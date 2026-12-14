@@ -280,6 +280,8 @@ def is_login_url(url: str) -> bool:
 
 def flag_blocked(reason: str, url: str):
     """O dashboard vê isso em /captcha/status: reason=captcha (resolver a verificação) ou login (entrar na conta)."""
+    if not captcha_state["needed"]:
+        logging.getLogger("uvicorn.error").warning("bloqueio: reason=%s url=%s", reason, url)
     captcha_state.update(needed=True, reason=reason, blocked_url=url, since=captcha_state["since"] or time.time())
 
 
@@ -483,8 +485,10 @@ async def has_captcha(page) -> str:
     """O que indicou bloqueio/captcha (vazio = nada); o motivo vai no `detail` da resposta."""
     if "captcha" in page.url or any(p in page.url for p in BLOCK_PATHS):
         return f"url: {page.url}"
-    el = await page.query_selector(SEL_CAPTCHA)
-    return f"elemento: {(await el.evaluate('e => e.outerHTML'))[:160]}" if el else ""
+    for el in await page.query_selector_all(SEL_CAPTCHA):
+        if await el.is_visible():  # elemento escondido (badge/script com "captcha" na classe) não é bloqueio: prendia o estado
+            return f"elemento: {(await el.evaluate('e => e.outerHTML'))[:160]}"
+    return ""
 
 
 async def wait_captcha(page) -> bool:
@@ -519,7 +523,7 @@ def parse_coupons(html: str) -> dict:
         except ValueError:
             i += 1
             continue
-        if "code" in obj and "discount_type" in obj:
+        if obj.get("code") and "discount_type" in obj:  # cupom sem código (ativação "EU_QUERO") não é digitável
             found[obj["code"].upper()] = obj
     return found
 
@@ -832,7 +836,8 @@ async def check(item: Item) -> dict:
     out = {"status": "ok", "store_price": price, "price_matches": int(price) == int(item.price),
            "coupon_applied": False, "price_with_coupon": None, "cached": age is not None,
            "cache_age_s": None if age is None else round(age)}
-    if item.coupon:
+    in_page = store.get("coupon_in_page", False)
+    if item.coupon and not in_page:  # vitrine já com o badge "com Cupom": cupom aplicado, só compara o preço lido
         try:
             c, msg = await bounded(get_coupon(item.coupon), REQUEST_TIMEOUT_S)
         except Exception as e:  # lista de cupons não carregou: inconclusivo, não "inválido"
@@ -849,7 +854,6 @@ async def check(item: Item) -> dict:
                 if out["status"] == "ok":
                     with_coupon = final
                     out.update(coupon_applied=True, price_with_coupon=final)
-    in_page = store.get("coupon_in_page", False)
     if in_page and out["status"] == "ok":  # a vitrine já tem o cupom: não desconta de novo
         out.update(coupon_applied=False, price_with_coupon=price if item.coupon else None)
         with_coupon = None
@@ -1073,6 +1077,8 @@ async def watch_session(s: dict):
                 await asyncio.sleep(5)  # deixa os cookies serem gravados no perfil
                 clear_blocked()
                 return await end_session(s, "solved")
+        if not await has_captcha(page):  # expirou sem captcha visível: não deixa o alerta preso (bloqueava as leituras)
+            clear_blocked()
         await end_session(s, "expired")
     except Exception as e:
         await end_session(s, "expired", str(e))
