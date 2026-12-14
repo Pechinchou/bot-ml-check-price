@@ -45,6 +45,10 @@ seu sistema/dashboard ──HTTP + token──▶ API (FastAPI, porta 8000)
   (`COUPON_LEDGER_FILE`) guarda o que já foi digitado por 24 h (1 h se não houve resposta) e sobrevive a restart.
   Um 403/429 no `input-code` pausa toda inserção por 30 min, e 1 h, 2 h, 6 h nos bloqueios seguidos.
 - Se o navegador do servidor fechar ou morrer, a API **encerra o processo** e o Docker o reinicia sozinho.
+- **Listas de ofertas** (`GET /deals/page?url=…`) para a automação do promo-feed: só `/ofertas` e
+  `lista.mercadolivre.com.br`, uma página por vez, **40 s no mínimo** entre duas (`DEALS_MIN_GAP_S`), cache de 5 min
+  por URL, fora dos `SLOTS` (nunca toma a vez da conferência). Lista de cupom devolve o cupom da carteira pelo
+  `coupon_campaign_id`. Com a conta em captcha/deslogada, responde `captcha`/`login_required` sem abrir aba.
 
 ---
 

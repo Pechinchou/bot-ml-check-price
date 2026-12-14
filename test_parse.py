@@ -203,3 +203,48 @@ assert wallet_total_pages(_page({"activeCouponsData": {"pagination": {"page": 1,
                                                        "totalCouponsQuantity": "85"}})) == 3
 assert wallet_total_pages(_page({"activeCouponsData": {"pagination": {"page": 1, "total": 500}, "rawCoupons": RAW}})) == WALLET_MAX_PAGES
 print("carteira paginada ok")
+
+# --- listas de ofertas (/deals/page) ---
+from app import coupon_campaign_id, deal_from_card, deals_url_allowed, parse_deals_page
+assert deals_url_allowed("https://www.mercadolivre.com.br/ofertas?container_id=MLB1599405-1&page=2")
+assert deals_url_allowed("https://lista.mercadolivre.com.br/_Container_aff-list-7?coupon_campaign_id=13521463")
+assert not deals_url_allowed("https://www.mercadolivre.com.br/p/MLB1") and not deals_url_allowed("http://lista.mercadolivre.com.br/x")
+assert not deals_url_allowed("https://lista.mercadolivre.com.br.evil.com/x") and not deals_url_allowed("https://evil.com/ofertas")
+assert coupon_campaign_id("https://lista.mercadolivre.com.br/_Container_x?coupon_campaign_id=42") == "42"
+assert coupon_campaign_id("https://www.mercadolivre.com.br/ofertas") is None
+CARD = {"metadata": {"id": "MLB7699928336", "product_id": "MLB63335606", "url": "www.mercadolivre.com.br/celular/p/MLB63335606#x=1",
+                     "tracks": {"price": {"price": 1011.12}}},
+        "pictures": {"pictures": [{"id": "864503-MLA118251143201_092026"}]},
+        "components": [{"type": "title", "title": {"text": " Celular Samsung "}},
+                       {"type": "price", "price": {"current_price": {"value": 1011}, "discount_pct": 45,
+                                                   "price_labels": [{"values": [{"key": "previous_price", "price": {"value": 1855.71}}]}],
+                                                   "discount_complement": {"values": [{"label": {"text": "no Pix com Cupom"}}]}}},
+                       {"type": "promotions", "promotions": [{"type": "coupon", "text": "20% OFF com Cupom"}]}]}
+D = deal_from_card(CARD)
+assert D == {"id": "MLB7699928336", "product_id": "MLB63335606", "url": "https://www.mercadolivre.com.br/celular/p/MLB63335606",
+             "title": "Celular Samsung", "price": 1011.12, "old_price": 1855.71, "discount_pct": 45,
+             "image_url": "https://http2.mlstatic.com/D_NQ_NP_2X_864503-MLA118251143201_092026-F.webp",
+             "price_note": "no Pix com Cupom", "promotions": ["20% OFF com Cupom"]}  # centavos do tracks, não o 1011 arredondado
+assert deal_from_card({**CARD, "metadata": {"id": "x"}}) is None  # sem MLB: banner/anúncio quebrado
+OFFERS = parse_deals_page(_page({"data": {"items": [{"card": CARD}], "paging": {"limit": 48, "offset": 0, "total": 374},
+                                          "selectors": [{"filter": {"promotion_type": "lightning", "container_id": "MLB1599405-1"},
+                                                         "name": "Ofertas relâmpago"}],
+                                          "availableFilters": [{"id": "price", "name": "Preço", "values": [{"id": "*-1000.0"}]},
+                                                               {"id": "shipping_cost", "name": "Custo de envio",
+                                                                "values": [{"id": "free", "name": "Grátis"}]}]}}))
+assert OFFERS["kind"] == "offers" and len(OFFERS["items"]) == 1 and OFFERS["total"] == 374 and OFFERS["has_next"]
+assert OFFERS["tabs"] == [{"id": "container_id=MLB1599405-1&promotion_type=lightning", "label": "Ofertas relâmpago"}]
+assert OFFERS["filter_groups"] == [{"id": "shipping_cost", "label": "Custo de envio", "values": [{"id": "free", "label": "Grátis"}]}]
+LAST = parse_deals_page(_page({"data": {"items": [{"card": CARD}], "paging": {"limit": 48, "offset": 336, "total": 374}}}))
+assert not LAST["has_next"]
+LIST = parse_deals_page(_page({"initialState": {"results": [{"polycard": CARD}],
+                                                "pagination": {"next_page": {"url": "https://lista.mercadolivre.com.br/x_Desde_49"}}}}))
+assert LIST["kind"] == "list" and LIST["has_next"] and LIST["tabs"] == [] and LIST["total"] is None
+assert not parse_deals_page(_page({"initialState": {"results": [{"polycard": CARD}], "pagination": {}}}))["has_next"]
+for broken in ("<html>captcha</html>", _page({"data": {"semItems": []}}), "_n.ctx.r={quebrado"):
+    try:
+        parse_deals_page(broken)
+        raise AssertionError("página ilegível não pode virar lista vazia")
+    except ValueError:
+        pass
+print("deals ok")

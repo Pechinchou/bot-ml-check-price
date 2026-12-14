@@ -33,6 +33,11 @@ LEDGER_ANSWERED_TTL_S = 24 * 3600
 LEDGER_UNREACHED_TTL_S = 3600  # tentativa sem resposta (timeout, 403): conta como tentativa por 1 h
 INSERT_PAUSE_STEPS_S = (1800, 3600, 7200, 21600)  # 403 seguidos alongam a pausa: insistir no bloqueio o aprofunda
 STORE_TTL_S = 600  # cache da leitura da loja por URL
+# Listas de ofertas (/ofertas e lista.mercadolivre.com.br) para a automação do promo-feed: uma página por vez, com
+# folga mínima entre duas, seja quem for que chame. O cache cobre "abas" + "testar filtros" logo em seguida na tela.
+DEALS_MIN_GAP_S = float(os.getenv("DEALS_MIN_GAP_S", "40"))
+DEALS_TTL_S = 300
+DEALS_PICTURE_URL = "https://http2.mlstatic.com/D_NQ_NP_2X_{}-F.webp"
 _h = os.getenv("HEADLESS", "0").lower()
 HEADLESS = "virtual" if _h == "virtual" else _h in ("1", "true", "yes")  # virtual = Xvfb (só Linux/Docker); headless: não dá p/ resolver captcha
 # display = navegador visível numa tela virtual fixa (DISPLAY, ex. :99) espelhada por VNC: captcha resolvido remotamente (/captcha/*)
@@ -122,6 +127,9 @@ session_lock = asyncio.Lock()  # uma checagem por vez: chamadas simultâneas esp
 captcha_state = {"needed": False, "reason": None, "blocked_url": None, "since": None, "session": None}  # reason: "captcha"|"login"; 1 sessão por vez
 store_cache: dict[str, tuple[float, dict]] = {}  # varrido por sweep_caches() a cada ciclo do watchdog
 store_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)  # 1 consulta por URL, mesmo em lote
+deals_cache: dict[str, tuple[float, dict]] = {}  # url -> (ts, página de ofertas lida)
+deals_pages = asyncio.Semaphore(1)  # listas de ofertas fora dos SLOTS: nunca tomam a vez da conferência de preço
+last_deals_start = 0.0
 
 
 def parse_price(text: str) -> float:
@@ -249,7 +257,8 @@ def norm_url(url: str) -> str:
 
 def sweep_caches(now: float):
     """Remove entradas vencidas e locks ociosos (sem isso as URLs distintas se acumulam para sempre)."""
-    for cache, ttl in ((store_cache, STORE_TTL_S), (eligible_cache, ELIGIBLE_TTL_S), (ineligible_cache, INELIGIBLE_TTL_S)):
+    for cache, ttl in ((store_cache, STORE_TTL_S), (eligible_cache, ELIGIBLE_TTL_S), (ineligible_cache, INELIGIBLE_TTL_S),
+                       (deals_cache, DEALS_TTL_S)):
         for k in [k for k, v in cache.items() if not fresh(v[0] if isinstance(v, tuple) else v, now, ttl)]:
             cache.pop(k, None)
     for k in [k for k, lock in store_locks.items() if not lock.locked()]:
@@ -653,6 +662,98 @@ def parse_wallet_page(html: str) -> dict:
         "coupons": coupons,
     }
 
+def deals_url_allowed(url: str) -> bool:
+    """Só as listas que a automação lê: /ofertas (abas e filtros na query) e lista.mercadolivre.com.br (cupom, loja)."""
+    u = urlparse(url.strip())
+    if u.scheme != "https":
+        return False
+    if u.hostname == "lista.mercadolivre.com.br":
+        return True
+    return u.hostname == "www.mercadolivre.com.br" and u.path.rstrip("/") == "/ofertas"
+
+
+def coupon_campaign_id(url: str) -> str | None:
+    return dict(parse_qsl(urlparse(url).query)).get("coupon_campaign_id") or None
+
+
+def _amount(value) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
+
+
+def deal_from_card(card: dict) -> dict | None:
+    """Um card (polycard) da lista -> oferta. Sem id, título ou preço: fora (anúncio quebrado, banner)."""
+    meta = card.get("metadata") or {}
+    parts = {c.get("type"): c for c in card.get("components") or [] if isinstance(c, dict)}
+    title = (((parts.get("title") or {}).get("title") or {}).get("text") or "").strip()
+    price_box = (parts.get("price") or {}).get("price") or {}
+    # tracks.price.price tem os centavos que o card arredonda (R$ 1.011,12 vira 1011 no current_price)
+    price = _amount(((meta.get("tracks") or {}).get("price") or {}).get("price")) or \
+        _amount((price_box.get("current_price") or {}).get("value"))
+    item_id = meta.get("id")
+    if not (isinstance(item_id, str) and item_id.startswith("MLB") and title and price):
+        return None
+    old_price = next((_amount((v.get("price") or {}).get("value")) for label in price_box.get("price_labels") or []
+                      for v in label.get("values") or [] if v.get("key") == "previous_price"), None)
+    path = str(meta.get("url") or "").split("#")[0]
+    url = path if path.startswith("http") else f"https://{path}" if path else None
+    pictures = (card.get("pictures") or {}).get("pictures") or []
+    picture = pictures[0].get("id") if pictures and isinstance(pictures[0], dict) else None
+    note = ((price_box.get("discount_complement") or {}).get("values") or [{}])[0].get("label", {}).get("text")
+    promotions = [p.get("text") for p in ((parts.get("promotions") or {}).get("promotions") or []) if p.get("text")]
+    return {
+        "id": item_id,
+        "product_id": meta.get("product_id"),
+        "url": url,
+        "title": title,
+        "price": price,
+        "old_price": old_price if old_price and old_price > price else None,
+        "discount_pct": price_box.get("discount_pct"),
+        "image_url": DEALS_PICTURE_URL.format(picture) if picture else None,
+        "price_note": note,  # "no Pix", "com Cupom", "no Pix com 2 Cupons": o preço já vem com isso aplicado
+        "promotions": promotions,
+    }
+
+
+def parse_deals_page(html: str) -> dict:
+    """/ofertas (pageProps.data) ou lista (pageProps.initialState) -> {kind, items, tabs, filter_groups, total, has_next}.
+    Página sem a lista: ValueError (nunca "lista vazia", que faria a automação achar que acabou)."""
+    start = html.find("_n.ctx.r=")
+    if start == -1:
+        raise ValueError("página sem _n.ctx.r")
+    try:
+        ctx, _ = json.JSONDecoder().raw_decode(html, start + len("_n.ctx.r="))
+    except ValueError as e:
+        raise ValueError(f"_n.ctx.r ilegível: {e}") from e
+    props = (ctx.get("appProps") or {}).get("pageProps") or {}
+    data, state = props.get("data"), props.get("initialState")
+    if isinstance(data, dict) and isinstance(data.get("items"), list):
+        cards = [i.get("card") for i in data["items"] if isinstance(i, dict)]
+        paging = data.get("paging") or {}
+        limit, offset, total = paging.get("limit") or 48, paging.get("offset") or 0, paging.get("total")
+        tabs = [{"id": urlencode(sorted((k, str(v)) for k, v in (sel.get("filter") or {}).items())), "label": sel.get("name")}
+                for sel in data.get("selectors") or [] if sel.get("filter") and sel.get("name")]
+        groups = [{"id": f.get("id"), "label": f.get("name"),
+                   "values": [{"id": v.get("id"), "label": v.get("name")} for v in f.get("values") or [] if v.get("id")]}
+                  for f in data.get("availableFilters") or [] if f.get("id") and f.get("id") != "price"]
+        kind, has_next = "offers", bool(cards) and isinstance(total, int) and offset + limit < total
+    elif isinstance(state, dict) and isinstance(state.get("results"), list):
+        cards = [r.get("polycard") for r in state["results"] if isinstance(r, dict)]
+        pagination = state.get("pagination") or {}
+        kind, tabs, groups, total = "list", [], [], None
+        has_next = bool(cards) and bool((pagination.get("next_page") or {}).get("url"))
+    else:
+        raise ValueError(f"pageProps sem lista de ofertas (chaves: {sorted(props)[:12]})")
+    items = [d for d in (deal_from_card(c) for c in cards if isinstance(c, dict)) if d]
+    return {"kind": kind, "items": items, "tabs": tabs, "filter_groups": groups, "total": total, "has_next": has_next}
+
+
+async def deals_pace():
+    """DEALS_MIN_GAP_S entre o início de duas leituras de lista (chamado dentro de deals_pages: uma por vez)."""
+    global last_deals_start
+    await asyncio.sleep(max(0.0, last_deals_start + DEALS_MIN_GAP_S - time.time()))
+    last_deals_start = time.time()
+
+
 coupon_lock = asyncio.Lock()  # evita inserir o mesmo código várias vezes em lote
 
 
@@ -1054,6 +1155,46 @@ async def read_wallet_tab(tab, page: int) -> dict:
     if parsed["page"] != page:  # ML ignorou/limitou ?page=: repetir outra página faria cupons "sumirem"
         raise ValueError(f"pedida a página {page}, veio a {parsed['page']} de {parsed['total_pages']}")
     return {"status": "ok", **parsed}
+
+
+@api.get("/deals/page")
+async def deals_page(url: str = Query(..., max_length=2000)):
+    """Uma página de lista de ofertas, já lida. Quem chama dá o ritmo e monta a URL (aba, filtros, página); aqui só
+    se garante a folga mínima e que a conta bloqueada não abre aba."""
+    if not deals_url_allowed(url):
+        raise HTTPException(400, "só /ofertas e lista.mercadolivre.com.br")
+    hit = deals_cache.get(url)
+    if hit and fresh(hit[0], time.time(), DEALS_TTL_S):
+        return {**hit[1], "cached": True}
+    async with deals_pages:
+        if captcha_state["needed"]:
+            reason = "login_required" if captcha_state["reason"] == "login" else "captcha"
+            return {"status": reason, "detail": "conta bloqueada: veja /captcha/status"}
+        await deals_pace()
+        tab = await light_page()
+        try:
+            await tab.goto(url, wait_until="domcontentloaded")
+            if is_login_url(tab.url):
+                flag_blocked("login", HOME_URL)
+                return {"status": "login_required", "detail": f"url: {tab.url}"}
+            if reason := await has_captcha(tab):
+                flag_blocked("captcha", tab.url)
+                return {"status": "captcha", "detail": reason}
+            parsed = parse_deals_page(await tab.content())
+        except Exception as e:
+            return {"status": "error", "detail": f"{type(e).__name__}: {e}"[:300]}
+        finally:
+            await tab.close()
+    coupon = None
+    if campaign := coupon_campaign_id(url):
+        try:  # carteira em cache (5 min): o código do cupom não vem na lista, só o "com Cupom" no preço
+            coupon = next((c for c in (await load_coupons())[0].values() if str(c.get("campaign_id")) == campaign), None)
+        except Exception as e:
+            logging.getLogger("uvicorn.error").warning("cupom %s fora da carteira: %s", campaign, e)
+    stats["deals_pages"] += 1
+    result = {"status": "ok", **parsed, "coupon": coupon, "cached": False}
+    deals_cache[url] = (time.time(), result)
+    return result
 
 
 @api.post("/check")
