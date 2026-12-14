@@ -132,3 +132,29 @@ for broken in ("<html>sem dados</html>", _page({"outra": {}}), "_n.ctx.r={quebra
         raise AssertionError("página ilegível não pode virar carteira vazia")
     except ValueError:
         pass
+
+# registro de cupons digitados: cada código uma vez, 403 pausa e alonga a pausa
+from app import insert_outcome, ledger_fresh, load_ledger, pause_after_block, save_ledger
+assert insert_outcome(403, "") == "blocked" and insert_outcome(429, "x") == "blocked"
+assert insert_outcome(200, "O cupom esgotou.") == "answered" and insert_outcome(None, "") == "interrupted"
+assert ledger_fresh({"at": 0, "outcome": "answered"}, 23 * 3600) and not ledger_fresh({"at": 0, "outcome": "answered"}, 25 * 3600)
+assert not ledger_fresh({"at": 0, "outcome": "interrupted"}, 3601)
+with tempfile.TemporaryDirectory() as d:
+    f = Path(d) / "sub" / "ledger.json"
+    assert load_ledger(f, 0) == {"paused_until": 0.0, "strikes": 0, "codes": {}}  # sem arquivo: vazio
+    L = load_ledger(f, 0)
+    assert pause_after_block(L, 100) == 1800 and pause_after_block(L, 2000) == 3600 and L["paused_until"] == 5600
+    L["codes"] = {"NOVO": {"at": 1000, "outcome": "answered", "msg": "ok"}, "VELHO": {"at": 0, "outcome": "interrupted", "msg": ""}}
+    save_ledger(f, L)
+    back = load_ledger(f, 4000)  # depois de um restart
+    assert list(back["codes"]) == ["NOVO"] and back["strikes"] == 2 and back["paused_until"] == 5600
+    f.write_text("{quebrado")
+    assert load_ledger(f, 0)["codes"] == {}
+print("ledger ok")
+
+# carteira paginada: o bot lê todas as páginas (27/11: 79 cupons em 3; só a 1ª fazia redigitar os outros)
+from app import WALLET_MAX_PAGES, wallet_total_pages
+assert wallet_total_pages(_page({"activeCouponsData": {"pagination": {"page": 1, "total": 3}, "rawCoupons": RAW}})) == 3
+assert wallet_total_pages("<html>sem paginação</html>") == 1
+assert wallet_total_pages(_page({"activeCouponsData": {"pagination": {"page": 1, "total": 500}, "rawCoupons": RAW}})) == WALLET_MAX_PAGES
+print("carteira paginada ok")

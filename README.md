@@ -39,7 +39,11 @@ seu sistema/dashboard ──HTTP + token──▶ API (FastAPI, porta 8000)
 - **Uma conta, um navegador, um perfil.** A sessão do Mercado Livre fica em `profile/`.
 - **Ritmo controlado:** 1 aba por vez e intervalo mínimo entre leituras (`MIN_GAP_S`), para reduzir captcha.
 - **Cache de 10 min por URL:** repetir o mesmo produto não reabre a loja.
-- **Cupons** vêm da conta logada (`/cupons/active`); se o código não estiver lá, a API o insere na conta.
+- **Cupons** vêm da conta logada (`/cupons/active`, **todas as páginas** da carteira, até 10); se o código não
+  estiver lá, a API o insere na conta.
+  **Cada código é inserido uma vez só**, por qualquer captura: o registro `profile/coupon-ledger.json`
+  (`COUPON_LEDGER_FILE`) guarda o que já foi digitado por 24 h (1 h se não houve resposta) e sobrevive a restart.
+  Um 403/429 no `input-code` pausa toda inserção por 30 min, e 1 h, 2 h, 6 h nos bloqueios seguidos.
 - Se o navegador do servidor fechar ou morrer, a API **encerra o processo** e o Docker o reinicia sozinho.
 
 ---

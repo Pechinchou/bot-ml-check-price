@@ -24,6 +24,13 @@ SEL_LOGGED_IN = "a.nav-header-user-myml, .nav-header-user-myml, [data-js='user-m
 COUPONS_URL = "https://www.mercadolivre.com.br/cupons/active"
 WALLET_LIST_KEYS = ("activeCouponsData", "filteredCouponsData")  # "Meus cupons" primeiro: /cupons/filter traz as duas listas
 COUPONS_TTL_S = 300
+WALLET_MAX_PAGES = 10
+WALLET_PAGE_GAP_MS = 1500  # entre páginas da carteira: ritmo de quem rola a lista
+# Cada código é digitado na conta UMA vez (por qualquer captura): repetir o input-code rendeu 403 na conta inteira.
+LEDGER_FILE = Path(os.getenv("COUPON_LEDGER_FILE", "profile/coupon-ledger.json"))
+LEDGER_ANSWERED_TTL_S = 24 * 3600
+LEDGER_UNREACHED_TTL_S = 3600  # tentativa sem resposta (timeout, 403): conta como tentativa por 1 h
+INSERT_PAUSE_STEPS_S = (1800, 3600, 7200, 21600)  # 403 seguidos alongam a pausa: insistir no bloqueio o aprofunda
 STORE_TTL_S = 600  # cache da leitura da loja por URL
 _h = os.getenv("HEADLESS", "0").lower()
 HEADLESS = "virtual" if _h == "virtual" else _h in ("1", "true", "yes")  # virtual = Xvfb (só Linux/Docker); headless: não dá p/ resolver captcha
@@ -517,8 +524,17 @@ def parse_coupons(html: str) -> dict:
     return found
 
 
+def wallet_total_pages(html: str) -> int:
+    """Páginas da carteira (/cupons/active?page=N); 1 se a paginação não vier na página."""
+    try:
+        return min(parse_wallet_page(html)["total_pages"], WALLET_MAX_PAGES)
+    except (ValueError, KeyError, TypeError):
+        return 1
+
+
 async def load_coupons(force: bool = False) -> dict:
-    """Cupons ativos da conta logada; os dados vêm como JSON embutido na página."""
+    """Cupons ativos da conta logada, TODAS as páginas (27/11: 79 cupons em 3; só a 1ª deixava os outros
+    como "fora da conta" e o código era digitado de novo). Os dados vêm como JSON embutido na página."""
     global coupons_cache
     ts, cache = coupons_cache
     if not force and time.time() - ts < COUPONS_TTL_S:
@@ -528,28 +544,41 @@ async def load_coupons(force: bool = False) -> dict:
         try:
             await page.goto(COUPONS_URL, wait_until="domcontentloaded")
             await page.wait_for_selector("text=Meus cupons", timeout=15000)
-            found = parse_coupons(await page.content())
+            html = await page.content()
+            found = parse_coupons(html)
+            for n in range(2, wallet_total_pages(html) + 1):
+                await page.wait_for_timeout(WALLET_PAGE_GAP_MS)
+                await page.goto(f"{COUPONS_URL}?page={n}", wait_until="domcontentloaded")
+                await page.wait_for_selector("text=Meus cupons", timeout=15000)
+                for code, c in parse_coupons(await page.content()).items():
+                    found.setdefault(code, c)
         finally:
             await page.close()
     coupons_cache = (time.time(), found)
     return found
 
 
-async def add_coupon(code: str) -> str:
-    """Insere o código na conta (modal 'Inserir código' em /cupons); devolve o texto do modal."""
+async def add_coupon(code: str) -> tuple[str, int | None]:
+    """Insere o código na conta (modal 'Inserir código' em /cupons) -> (texto do modal, status HTTP do input-code)."""
     async with coupon_pages:
         page = await browser_ctx.new_page()
         try:
             await page.goto(ADD_COUPON_URL, wait_until="domcontentloaded")
             await page.click(SEL_ADD_COUPON_LINK)
             await page.fill(SEL_ADD_COUPON_INPUT, code)
-            await page.get_by_role("button", name="Inserir", exact=True).click()
+            status = None
+            try:
+                async with page.expect_response(lambda r: "/cupons/api/input-code" in r.url, timeout=15000) as answer:
+                    await page.get_by_role("button", name="Inserir", exact=True).click()
+                status = (await answer.value).status
+            except Exception:  # sem resposta da rota: o texto do modal ainda diz o que houve
+                pass
             await page.wait_for_timeout(2500)
             # sobe do input até o menor ancestral com texto curto: o corpo do modal com a mensagem do site
             return await page.eval_on_selector(SEL_ADD_COUPON_INPUT, """el => {
                 while (el.parentElement && el.innerText.length < 40) el = el.parentElement;
                 return el.innerText.replace(/\\s+/g, ' ').trim();
-            }""")
+            }"""), status
         finally:
             await page.close()
 
@@ -607,12 +636,71 @@ def parse_wallet_page(html: str) -> dict:
 coupon_lock = asyncio.Lock()  # evita inserir o mesmo código várias vezes em lote
 
 
+def ledger_fresh(entry: dict, now: float) -> bool:
+    ttl = LEDGER_ANSWERED_TTL_S if entry.get("outcome") == "answered" else LEDGER_UNREACHED_TTL_S
+    return fresh(entry.get("at", 0), now, ttl)
+
+
+def load_ledger(path: Path, now: float) -> dict:
+    """{"paused_until", "strikes", "codes": {CÓDIGO: {at, outcome, msg}}}; arquivo ausente/ilegível = vazio."""
+    try:
+        data = json.loads(path.read_text())
+        codes = {k: v for k, v in data.get("codes", {}).items() if ledger_fresh(v, now)}
+        return {"paused_until": float(data.get("paused_until", 0)), "strikes": int(data.get("strikes", 0)), "codes": codes}
+    except Exception:
+        return {"paused_until": 0.0, "strikes": 0, "codes": {}}
+
+
+def save_ledger(path: Path, data: dict):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data))
+        tmp.replace(path)
+    except Exception as e:
+        logging.getLogger("uvicorn.error").warning("registro de cupons não salvo: %s", e)
+
+
+def insert_outcome(status: int | None, msg: str) -> str:
+    """blocked = 403/429 na borda (o código nem chegou na conta); answered = o ML respondeu sobre o cupom."""
+    if status in (403, 429):
+        return "blocked"
+    return "answered" if msg else "interrupted"
+
+
+def pause_after_block(data: dict, now: float) -> float:
+    step = INSERT_PAUSE_STEPS_S[min(data["strikes"], len(INSERT_PAUSE_STEPS_S) - 1)]
+    data["paused_until"], data["strikes"] = now + step, data["strikes"] + 1
+    return step
+
+
+ledger = load_ledger(LEDGER_FILE, time.time())
+
+
 async def get_coupon(code: str) -> tuple[dict | None, str]:
     code = code.strip().upper()
     async with coupon_lock:
         if c := (await load_coupons()).get(code):
             return c, ""
-        msg = await add_coupon(code)
+        now = time.time()
+        if (entry := ledger["codes"].get(code)) and ledger_fresh(entry, now):  # já digitado: a carteira é a resposta
+            return None, entry.get("msg") or "cupom já inserido nesta conta"
+        if now < ledger["paused_until"]:
+            return None, "inserção de cupom pausada: o Mercado Livre bloqueou a conta"
+        # gravado ANTES de digitar: timeout/queda no meio também conta como tentativa
+        ledger["codes"][code] = {"at": now, "outcome": "interrupted", "msg": ""}
+        save_ledger(LEDGER_FILE, ledger)
+        msg, status = await add_coupon(code)
+        outcome = insert_outcome(status, msg)
+        ledger["codes"][code] = {"at": time.time(), "outcome": outcome, "msg": msg}
+        if outcome == "blocked":
+            step = pause_after_block(ledger, time.time())
+            logging.getLogger("uvicorn.error").warning("input-code %s: ML bloqueou (%s); pausando %ds", code, status, step)
+        elif outcome == "answered":
+            ledger["strikes"] = 0
+        save_ledger(LEDGER_FILE, ledger)
+        if outcome == "blocked":
+            return None, "inserção de cupom pausada: o Mercado Livre bloqueou a conta"
         return (await load_coupons(force=True)).get(code), msg
 
 
@@ -969,6 +1057,8 @@ def clear_account_caches():
     store_cache.clear()
     eligible_cache.clear()
     ineligible_cache.clear()
+    ledger["codes"].clear()  # conta nova: os códigos digitados eram da outra
+    save_ledger(LEDGER_FILE, ledger)
 
 
 async def watch_session(s: dict):
