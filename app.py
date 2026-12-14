@@ -26,6 +26,7 @@ WALLET_LIST_KEYS = ("activeCouponsData", "filteredCouponsData")  # "Meus cupons"
 COUPONS_TTL_S = 300
 WALLET_MAX_PAGES = 10
 WALLET_PAGE_GAP_MS = 1500  # entre páginas da carteira: ritmo de quem rola a lista
+WALLET_READ_BUDGET_S = 60  # páginas extras da carteira param aqui (get_coupon roda dentro do REQUEST_TIMEOUT_S)
 # Cada código é digitado na conta UMA vez (por qualquer captura): repetir o input-code rendeu 403 na conta inteira.
 LEDGER_FILE = Path(os.getenv("COUPON_LEDGER_FILE", "profile/coupon-ledger.json"))
 LEDGER_ANSWERED_TTL_S = 24 * 3600
@@ -529,20 +530,25 @@ def parse_coupons(html: str) -> dict:
 
 
 def wallet_total_pages(html: str) -> int:
-    """Páginas da carteira (/cupons/active?page=N); 1 se a paginação não vier na página."""
+    """Páginas da carteira (/cupons/active?page=N). Sem o JSON de `_n.ctx.r`, cai no `"pagination"` solto no HTML;
+    sem nenhum dos dois, 1 (com aviso: só a 1ª página faria os cupons das outras serem digitados de novo)."""
     try:
         return min(parse_wallet_page(html)["total_pages"], WALLET_MAX_PAGES)
-    except (ValueError, KeyError, TypeError):
-        return 1
+    except Exception as e:
+        m = re.search(r'"pagination":\{"page":\d+,"total":(\d+)', html)
+        logging.getLogger("uvicorn.error").warning("paginação da carteira fora do _n.ctx.r (%s); regex: %s",
+                                                   str(e)[:160], m.group(1) if m else "sem paginação")
+        return min(int(m.group(1)), WALLET_MAX_PAGES) if m else 1
 
 
-async def load_coupons(force: bool = False) -> dict:
+async def load_coupons(force: bool = False) -> tuple[dict, bool]:
     """Cupons ativos da conta logada, TODAS as páginas (27/11: 79 cupons em 3; só a 1ª deixava os outros
-    como "fora da conta" e o código era digitado de novo). Os dados vêm como JSON embutido na página."""
+    como "fora da conta" e o código era digitado de novo). Os dados vêm como JSON embutido na página.
+    -> (cupons, completa): completa=False quando alguma página faltou; aí um código ausente NÃO está fora da conta."""
     global coupons_cache
     ts, cache = coupons_cache
     if not force and time.time() - ts < COUPONS_TTL_S:
-        return cache
+        return cache, True  # só leitura completa entra no cache
     async with coupon_pages:
         page = await light_page()
         try:
@@ -550,16 +556,26 @@ async def load_coupons(force: bool = False) -> dict:
             await page.wait_for_selector("text=Meus cupons", timeout=15000)
             html = await page.content()
             found = parse_coupons(html)
+            complete, deadline = True, time.time() + WALLET_READ_BUDGET_S
             for n in range(2, wallet_total_pages(html) + 1):
-                await page.wait_for_timeout(WALLET_PAGE_GAP_MS)
-                await page.goto(f"{COUPONS_URL}?page={n}", wait_until="domcontentloaded")
-                await page.wait_for_selector("text=Meus cupons", timeout=15000)
-                for code, c in parse_coupons(await page.content()).items():
-                    found.setdefault(code, c)
+                if time.time() > deadline:  # dentro do REQUEST_TIMEOUT_S de quem chamou: devolve o que já leu
+                    logging.getLogger("uvicorn.error").warning("carteira: prazo esgotado antes da página %d", n)
+                    complete = False
+                    break
+                try:
+                    await page.wait_for_timeout(WALLET_PAGE_GAP_MS)
+                    await page.goto(f"{COUPONS_URL}?page={n}", wait_until="domcontentloaded")
+                    await page.wait_for_selector("text=Meus cupons", timeout=15000)
+                    for code, c in parse_coupons(await page.content()).items():
+                        found.setdefault(code, c)
+                except Exception as e:  # uma página lenta não joga fora as outras
+                    logging.getLogger("uvicorn.error").warning("carteira: página %d falhou: %s", n, str(e)[:160])
+                    complete = False
         finally:
             await page.close()
-    coupons_cache = (time.time(), found)
-    return found
+    # leitura parcial não vai para o cache: a próxima consulta tenta a carteira inteira de novo
+    coupons_cache = (time.time() if complete else 0.0, found)
+    return found, complete
 
 
 async def add_coupon(code: str) -> tuple[str, int | None]:
@@ -633,7 +649,7 @@ def parse_wallet_page(html: str) -> dict:
     return {
         "page": page,
         "total_pages": max(int(pagination.get("total") or page), page),
-        "total_coupons": (data.get("totalCouponsQuantity") or {}).get("number"),
+        "total_coupons": total.get("number") if isinstance(total := data.get("totalCouponsQuantity"), dict) else total,
         "coupons": coupons,
     }
 
@@ -646,13 +662,32 @@ def ledger_fresh(entry: dict, now: float) -> bool:
 
 
 def load_ledger(path: Path, now: float) -> dict:
-    """{"paused_until", "strikes", "codes": {CÓDIGO: {at, outcome, msg}}}; arquivo ausente/ilegível = vazio."""
+    """{"account", "paused_until", "strikes", "codes": {CÓDIGO: {at, outcome, msg}}}; arquivo ausente/ilegível = vazio.
+    account = `orguserid` da conta dona do registro (None até a primeira inserção)."""
     try:
         data = json.loads(path.read_text())
         codes = {k: v for k, v in data.get("codes", {}).items() if ledger_fresh(v, now)}
-        return {"paused_until": float(data.get("paused_until", 0)), "strikes": int(data.get("strikes", 0)), "codes": codes}
+        return {"account": data.get("account") or None, "paused_until": float(data.get("paused_until", 0)),
+                "strikes": int(data.get("strikes", 0)), "codes": codes}
     except Exception:
-        return {"paused_until": 0.0, "strikes": 0, "codes": {}}
+        return {"account": None, "paused_until": 0.0, "strikes": 0, "codes": {}}
+
+
+def account_id(cookies: list[dict]) -> str | None:
+    """Id da conta logada: o cookie `orguserid` só existe logado (ver has_login_cookies)."""
+    return next((c["value"] for c in cookies if c.get("name") == "orguserid" and c.get("value")), None)
+
+
+def bind_ledger_account(data: dict, account: str | None) -> bool:
+    """Liga o registro à conta logada. Outra conta (login pela API, login.py ou profile/ copiado): os códigos e o
+    bloqueio eram da anterior e são zerados. Relogar na MESMA conta não mexe em nada. -> True se mudou."""
+    if not account or data.get("account") == account:
+        return False
+    if data.get("account"):
+        logging.getLogger("uvicorn.error").info("registro de cupons: conta trocou, registro da anterior descartado")
+        data["codes"], data["paused_until"], data["strikes"] = {}, 0.0, 0
+    data["account"] = account  # registro antigo sem conta: adota (manter os códigos é o lado seguro)
+    return True
 
 
 def save_ledger(path: Path, data: dict):
@@ -666,10 +701,11 @@ def save_ledger(path: Path, data: dict):
 
 
 def insert_outcome(status: int | None, msg: str) -> str:
-    """blocked = 403/429 na borda (o código nem chegou na conta); answered = o ML respondeu sobre o cupom."""
+    """blocked = 403/429 na borda (o código nem chegou na conta); answered = o ML respondeu sobre o cupom.
+    Sem status o input-code não voltou: o texto do modal ("Inserir código ...") não é resposta do ML."""
     if status in (403, 429):
         return "blocked"
-    return "answered" if msg else "interrupted"
+    return "answered" if status is not None and msg else "interrupted"
 
 
 def pause_after_block(data: dict, now: float) -> float:
@@ -684,13 +720,18 @@ ledger = load_ledger(LEDGER_FILE, time.time())
 async def get_coupon(code: str) -> tuple[dict | None, str]:
     code = code.strip().upper()
     async with coupon_lock:
-        if c := (await load_coupons()).get(code):
+        wallet, complete = await load_coupons()
+        if c := wallet.get(code):
             return c, ""
+        if bind_ledger_account(ledger, account_id(await browser_ctx.cookies())):
+            save_ledger(LEDGER_FILE, ledger)
         now = time.time()
         if (entry := ledger["codes"].get(code)) and ledger_fresh(entry, now):  # já digitado: a carteira é a resposta
             return None, entry.get("msg") or "cupom já inserido nesta conta"
         if now < ledger["paused_until"]:
             return None, "inserção de cupom pausada: o Mercado Livre bloqueou a conta"
+        if not complete:  # o código pode estar numa página que não veio: digitar de novo é o que rende 403
+            return None, "carteira lida pela metade: cupom não conferido (tente de novo)"
         # gravado ANTES de digitar: timeout/queda no meio também conta como tentativa
         ledger["codes"][code] = {"at": now, "outcome": "interrupted", "msg": ""}
         save_ledger(LEDGER_FILE, ledger)
@@ -705,7 +746,7 @@ async def get_coupon(code: str) -> tuple[dict | None, str]:
         save_ledger(LEDGER_FILE, ledger)
         if outcome == "blocked":
             return None, "inserção de cupom pausada: o Mercado Livre bloqueou a conta"
-        return (await load_coupons(force=True)).get(code), msg
+        return (await load_coupons(force=True))[0].get(code), msg
 
 
 async def coupon_eligible(item_id: str | None, price: float, loyalty: str, code: str) -> bool | None:
@@ -982,25 +1023,38 @@ async def wallet_page(page: int = Query(1, ge=1, le=500)):
         if captcha_state["needed"]:
             reason = "login_required" if captcha_state["reason"] == "login" else "captcha"
             return {"status": reason, "detail": "conta bloqueada: veja /captcha/status"}
-        tab = await light_page()
+        tab = None
         try:
-            await tab.goto(f"{COUPONS_URL}?page={page}", wait_until="domcontentloaded")
-            if is_login_url(tab.url):
-                flag_blocked("login", HOME_URL)
-                return {"status": "login_required", "detail": f"url: {tab.url}"}
-            if reason := await has_captcha(tab):
-                flag_blocked("captcha", tab.url)
-                return {"status": "captcha", "detail": reason}
-            await tab.wait_for_selector("text=Meus cupons", timeout=15000)
-            parsed = parse_wallet_page(await tab.content())
-            if parsed["page"] != page:  # ML ignorou/limitou ?page=: repetir outra página faria cupons "sumirem"
-                raise ValueError(f"pedida a página {page}, veio a {parsed['page']} de {parsed['total_pages']}")
-        except Exception as e:  # inclui ValueError do parse: erro, nunca carteira vazia
+            # bounded não espera o cancelamento: com o Firefox travado o semáforo volta e o resto não fica na fila
+            tab = await bounded(light_page(), 30)
+            result = await bounded(read_wallet_tab(tab, page), REQUEST_TIMEOUT_S)
+        except Exception as e:  # inclui ValueError do parse e TimeoutError: erro, nunca carteira vazia
             return {"status": "error", "detail": f"{type(e).__name__}: {e}"[:300]}
         finally:
-            await tab.close()
-    stats["wallet_pages"] += 1
+            if tab is not None:
+                try:
+                    await bounded(tab.close(), 10)
+                except Exception:
+                    pass
+    if result["status"] == "ok":
+        stats["wallet_pages"] += 1
+    return result
+
+
+async def read_wallet_tab(tab, page: int) -> dict:
+    await tab.goto(f"{COUPONS_URL}?page={page}", wait_until="domcontentloaded")
+    if is_login_url(tab.url):
+        flag_blocked("login", HOME_URL)
+        return {"status": "login_required", "detail": f"url: {tab.url}"}
+    if reason := await has_captcha(tab):
+        flag_blocked("captcha", tab.url)
+        return {"status": "captcha", "detail": reason}
+    await tab.wait_for_selector("text=Meus cupons", timeout=15000)
+    parsed = parse_wallet_page(await tab.content())
+    if parsed["page"] != page:  # ML ignorou/limitou ?page=: repetir outra página faria cupons "sumirem"
+        raise ValueError(f"pedida a página {page}, veio a {parsed['page']} de {parsed['total_pages']}")
     return {"status": "ok", **parsed}
+
 
 @api.post("/check")
 async def check_one(item: Item):
@@ -1061,8 +1115,8 @@ def clear_account_caches():
     store_cache.clear()
     eligible_cache.clear()
     ineligible_cache.clear()
-    ledger["codes"].clear()  # conta nova: os códigos digitados eram da outra
-    save_ledger(LEDGER_FILE, ledger)
+    # o registro de cupons NÃO é zerado aqui: relogar na mesma conta mantém códigos e pausa; troca de conta é
+    # detectada pelo orguserid em get_coupon (bind_ledger_account), venha o login de onde vier
 
 
 async def watch_session(s: dict):

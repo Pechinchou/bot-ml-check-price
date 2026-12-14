@@ -115,6 +115,8 @@ RAW = [{"campaign_id": "1", "code": "SEMPREOFF", "status": {"id": "ACTIVE"}, "ac
 W = parse_wallet_page(_page({"activeCouponsData": {"pagination": {"page": 2, "total": 3}, "rawCoupons": RAW,
                                                    "totalCouponsQuantity": {"number": 85}}}))
 assert W["page"] == 2 and W["total_pages"] == 3 and W["total_coupons"] == 85
+assert parse_wallet_page(_page({"activeCouponsData": {"pagination": {"page": 1, "total": 3}, "rawCoupons": RAW,
+                                                      "totalCouponsQuantity": 85}}))["total_coupons"] == 85  # número solto
 assert W["coupons"] == [{"code": "SEMPREOFF", "campaign_id": "1", "status": "ACTIVE", "expiration_date": "2026-11-20T02:59Z",
                          "activation_type": "INPUT_CODE", "title": "18% OFF com SEMPREOFF"}]  # "Eu quero" sem código fica fora
 # /cupons/filter traz "Todos" e "Meus cupons": vale a carteira
@@ -139,11 +141,12 @@ for broken in ("<html>sem dados</html>", _page({"outra": {}}), "_n.ctx.r={quebra
 from app import insert_outcome, ledger_fresh, load_ledger, pause_after_block, save_ledger
 assert insert_outcome(403, "") == "blocked" and insert_outcome(429, "x") == "blocked"
 assert insert_outcome(200, "O cupom esgotou.") == "answered" and insert_outcome(None, "") == "interrupted"
+assert insert_outcome(None, "Inserir código Inserir") == "interrupted"  # sem resposta do input-code: o modal não é resposta
 assert ledger_fresh({"at": 0, "outcome": "answered"}, 23 * 3600) and not ledger_fresh({"at": 0, "outcome": "answered"}, 25 * 3600)
 assert not ledger_fresh({"at": 0, "outcome": "interrupted"}, 3601)
 with tempfile.TemporaryDirectory() as d:
     f = Path(d) / "sub" / "ledger.json"
-    assert load_ledger(f, 0) == {"paused_until": 0.0, "strikes": 0, "codes": {}}  # sem arquivo: vazio
+    assert load_ledger(f, 0) == {"account": None, "paused_until": 0.0, "strikes": 0, "codes": {}}  # sem arquivo: vazio
     L = load_ledger(f, 0)
     assert pause_after_block(L, 100) == 1800 and pause_after_block(L, 2000) == 3600 and L["paused_until"] == 5600
     L["codes"] = {"NOVO": {"at": 1000, "outcome": "answered", "msg": "ok"}, "VELHO": {"at": 0, "outcome": "interrupted", "msg": ""}}
@@ -152,11 +155,51 @@ with tempfile.TemporaryDirectory() as d:
     assert list(back["codes"]) == ["NOVO"] and back["strikes"] == 2 and back["paused_until"] == 5600
     f.write_text("{quebrado")
     assert load_ledger(f, 0)["codes"] == {}
+import app as _app
+_saved = dict(_app.ledger)
+_app.LEDGER_FILE = Path(tempfile.mkdtemp()) / "ledger.json"
+_app.ledger.update(account="111", paused_until=9e9, strikes=4, codes={"X": {"at": 0, "outcome": "answered", "msg": ""}})
+_app.clear_account_caches()  # relogar (mesma conta ou não) não zera: a troca é vista pelo orguserid
+assert _app.ledger["paused_until"] == 9e9 and _app.ledger["strikes"] == 4 and "X" in _app.ledger["codes"]
+_app.ledger.clear(); _app.ledger.update(_saved)
+
+from app import account_id, bind_ledger_account
+assert account_id([{"name": "orguseridp", "value": "9"}, {"name": "orguserid", "value": "111"}]) == "111"
+assert account_id([{"name": "orguseridp", "value": "9"}]) is None  # deslogado
+L = {"account": "111", "paused_until": 9e9, "strikes": 3, "codes": {"X": {}}}
+assert not bind_ledger_account(L, "111") and L["codes"] and L["strikes"] == 3  # mesma conta: nada muda
+assert not bind_ledger_account(L, None) and L["codes"]  # sem cookie: não sabe a conta, não mexe
+assert bind_ledger_account(L, "222") and L == {"account": "222", "paused_until": 0.0, "strikes": 0, "codes": {}}
+L = {"account": None, "paused_until": 5.0, "strikes": 1, "codes": {"X": {}}}
+assert bind_ledger_account(L, "111") and L["account"] == "111" and L["codes"] and L["strikes"] == 1  # legado: adota
 print("ledger ok")
+
+# carteira lida pela metade: código ausente não é digitado (pode estar na página que faltou)
+class _Ctx:
+    async def cookies(self):
+        return [{"name": "orguserid", "value": "111"}]
+_typed = []
+async def _partial(force=False):
+    return {}, False
+async def _add(code):
+    _typed.append(code)
+    return "ok", 200
+_orig = (_app.load_coupons, _app.add_coupon, _app.browser_ctx, _app.LEDGER_FILE, dict(_app.ledger))
+_app.load_coupons, _app.add_coupon, _app.browser_ctx = _partial, _add, _Ctx()
+_app.LEDGER_FILE = Path(tempfile.mkdtemp()) / "ledger.json"
+_app.ledger.clear(); _app.ledger.update(account="111", paused_until=0.0, strikes=0, codes={})
+c, msg = asyncio.run(_app.get_coupon("semprooff"))
+assert c is None and "metade" in msg and _typed == [] and _app.ledger["codes"] == {}
+_app.load_coupons, _app.add_coupon, _app.browser_ctx, _app.LEDGER_FILE = _orig[:4]
+_app.ledger.clear(); _app.ledger.update(_orig[4])
+print("carteira parcial ok")
 
 # carteira paginada: o bot lê todas as páginas (27/11: 79 cupons em 3; só a 1ª fazia redigitar os outros)
 from app import WALLET_MAX_PAGES, wallet_total_pages
 assert wallet_total_pages(_page({"activeCouponsData": {"pagination": {"page": 1, "total": 3}, "rawCoupons": RAW}})) == 3
 assert wallet_total_pages("<html>sem paginação</html>") == 1
+assert wallet_total_pages('<html>{"pagination":{"page":1,"total":3}}</html>') == 3  # sem _n.ctx.r: regex da paginação
+assert wallet_total_pages(_page({"activeCouponsData": {"pagination": {"page": 1, "total": 3}, "rawCoupons": RAW,
+                                                       "totalCouponsQuantity": "85"}})) == 3
 assert wallet_total_pages(_page({"activeCouponsData": {"pagination": {"page": 1, "total": 500}, "rawCoupons": RAW}})) == WALLET_MAX_PAGES
 print("carteira paginada ok")
