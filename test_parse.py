@@ -205,7 +205,7 @@ assert wallet_total_pages(_page({"activeCouponsData": {"pagination": {"page": 1,
 print("carteira paginada ok")
 
 # --- listas de ofertas (/deals/page) ---
-from app import coupon_campaign_id, deal_from_card, deals_url_allowed, parse_deals_page
+from app import coupon_campaign_id, deal_from_card, deals_url_allowed, page_coupons, parse_deals_page
 assert deals_url_allowed("https://www.mercadolivre.com.br/ofertas?container_id=MLB1599405-1&page=2")
 assert deals_url_allowed("https://lista.mercadolivre.com.br/_Container_aff-list-7?coupon_campaign_id=13521463")
 assert not deals_url_allowed("https://www.mercadolivre.com.br/p/MLB1") and not deals_url_allowed("http://lista.mercadolivre.com.br/x")
@@ -235,6 +235,9 @@ assert _demand("Classificação 4.8 de 5 estrelas. Mais de 50mil produtos vendid
 assert _demand("Classificação 4.9 de 5 estrelas. Mais de 1000 produtos vendidos.") == (4.9, 1000)
 assert _demand("Classificação 4.9 de 5 estrelas. Mais de 1M produtos vendidos.") == (4.9, 1_000_000)
 assert _demand("Mais de 5 produtos vendidos.") == (None, 5) and _demand("") == (None, None)
+AD = deal_from_card({**CARD, "metadata": {**CARD["metadata"], "id": "MLB7876234266",
+                                           "url": "click1.mercadolivre.com.br/mclics/clicks/external/MLB/count#x=1"}})
+assert AD["url"] == "https://produto.mercadolivre.com.br/MLB-7876234266"  # patrocinado: rastreador vira link do anúncio
 OFFERS = parse_deals_page(_page({"data": {"items": [{"card": CARD}], "paging": {"limit": 48, "offset": 0, "total": 374},
                                           "selectors": [{"filter": {"promotion_type": "lightning", "container_id": "MLB1599405-1"},
                                                          "name": "Ofertas relâmpago"}],
@@ -257,3 +260,15 @@ for broken in ("<html>captcha</html>", _page({"data": {"semItems": []}}), "_n.ct
     except ValueError:
         pass
 print("deals ok")
+
+# --- cupom já aplicado na página do produto ("com Cupom") ---
+BENEFITS = ('x"benefits":{"original_price":{"value":135.68},"discounted_product_price":{"value":89.99},'
+            '"final_price":{"value":87.99},"coupons":[{"id":"15082078","source":"seller_coupon","status":"applied",'
+            '"label":"Cupom da loja","base_price":{"value":89.99},"partial_price":{"value":87.99},'
+            '"discount":{"mode":"fixed","value":2,"applied_amount":{"value":2}}},'
+            '{"id":"14939366","status":"not_applicable","label":"Compre R$ 399 e ganhe R$ 40 OFF",'
+            '"base_price":{"value":87.99},"discount":{"applied_amount":{"value":0}}}]},"y":1')
+assert page_coupons(BENEFITS) == [{"campaign_id": "15082078", "label": "Cupom da loja", "source": "seller_coupon",
+                                   "price_before": 89.99, "price_after": 87.99, "amount": 2.0}]
+assert page_coupons("sem benefits") == [] and page_coupons('"benefits":{"original_price":{') == []
+print("cupom da página ok")

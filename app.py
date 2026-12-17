@@ -322,6 +322,34 @@ def coupon_in_page(area_text: str, price: float, shown: float | None) -> bool:
     return "com cupom" in area_text.lower() or (shown is not None and price < shown - 0.5)
 
 
+BENEFITS_KEY = '"benefits":{"original_price"'
+
+
+def page_coupons(html: str) -> list[dict]:
+    """Cupons que a página do produto já aplicou no preço (benefits.coupons, status "applied"): o "com Cupom" da
+    vitrine. Cupom da loja não tem código; o ML aplica sozinho."""
+    start = html.find(BENEFITS_KEY)
+    if start == -1:
+        return []
+    try:
+        benefits, _ = json.JSONDecoder().raw_decode(html, start + len('"benefits":'))
+    except ValueError:
+        return []
+    found = []
+    for c in benefits.get("coupons") or []:
+        if not isinstance(c, dict) or c.get("status") != "applied":
+            continue
+        before = _amount((c.get("base_price") or {}).get("value"))
+        after = _amount((c.get("partial_price") or {}).get("value"))
+        amount = _amount(((c.get("discount") or {}).get("applied_amount") or {}).get("value"))
+        if before is None or after is None:
+            continue
+        found.append({"campaign_id": c.get("id"), "label": c.get("label") or "Cupom", "source": c.get("source"),
+                      "price_before": before, "price_after": after,
+                      "amount": amount if amount is not None else round(before - after, 2)})
+    return found
+
+
 def final_verdict(price: float, informed: float, coupon_final: float | None, in_page: bool = False) -> tuple[float, bool]:
     """Vitrine vence o cupom: se o informado já bate com a vitrine (ou a página já mostra o cupom), o ML já exibe
     o preço com cupom (aplicar de novo daria desconto em dobro). Retorna (preço final, bateu_com_a_vitrine)."""
@@ -680,6 +708,19 @@ def _amount(value) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
 
 
+PRODUCT_HOSTS = {"www.mercadolivre.com.br", "produto.mercadolivre.com.br"}
+
+
+def deal_url(raw: str, item_id: str) -> str:
+    """Link do card; card patrocinado traz o rastreador click1.mercadolivre.com.br/mclics/..., sem o produto:
+    aí vai o link do próprio anúncio, montado pelo id."""
+    path = raw.split("#")[0]
+    url = path if path.startswith("http") else f"https://{path}" if path else ""
+    if urlparse(url).hostname in PRODUCT_HOSTS:
+        return url
+    return f"https://produto.mercadolivre.com.br/MLB-{item_id.removeprefix('MLB')}"
+
+
 RATING_RE = re.compile(r"Classifica\S+\s+(\d(?:[.,]\d+)?)\s+de\s+5", re.I)
 SOLD_RE = re.compile(r"(\d[\d.,]*)\s*(milh\w+|mil|mi|m)?\s+(?:produtos?\s+)?vendidos?", re.I)
 
@@ -712,8 +753,7 @@ def deal_from_card(card: dict) -> dict | None:
         return None
     old_price = next((_amount((v.get("price") or {}).get("value")) for label in price_box.get("price_labels") or []
                       for v in label.get("values") or [] if v.get("key") == "previous_price"), None)
-    path = str(meta.get("url") or "").split("#")[0]
-    url = path if path.startswith("http") else f"https://{path}" if path else None
+    url = deal_url(str(meta.get("url") or ""), item_id)
     pictures = (card.get("pictures") or {}).get("pictures") or []
     picture = pictures[0].get("id") if pictures and isinstance(pictures[0], dict) else None
     note = ((price_box.get("discount_complement") or {}).get("values") or [{}])[0].get("label", {}).get("text")
@@ -965,13 +1005,15 @@ async def read_store(url: str, started: asyncio.Event) -> dict:
         if price is None:
             return {"status": "not_found"}
         in_page = coupon_in_page(area_text, price, shown)
+        coupons = page_coupons(await page.content()) if in_page else []
         logging.getLogger("uvicorn.error").info("preço: meta/lido=%s visível=%s cupom_na_página=%s texto=%r",
                                                 price, shown, in_page, area_text[:200])  # diagnóstico do "com Cupom"
         # leitura normal: o bloqueio passou. Captcha de OUTRA url não se apaga (o alerta sumia com o item ainda bloqueado)
         if captcha_state["reason"] != "captcha" or captcha_state["blocked_url"] == url \
                 or time.time() - (captcha_state["since"] or 0) > 600:
             clear_blocked()
-        return {"status": "ok", "price": price, "item_id": item_id, "loyalty": loyalty, "coupon_in_page": in_page}
+        return {"status": "ok", "price": price, "item_id": item_id, "loyalty": loyalty, "coupon_in_page": in_page,
+                "page_coupons": coupons}
     except Exception as e:  # um item com erro não derruba o batch
         return {"status": "error", "detail": str(e)}
     finally:
@@ -998,7 +1040,7 @@ async def check(item: Item) -> dict:
     price, with_coupon = store["price"], None
     out = {"status": "ok", "store_price": price, "price_matches": int(price) == int(item.price),
            "coupon_applied": False, "price_with_coupon": None, "cached": age is not None,
-           "cache_age_s": None if age is None else round(age)}
+           "cache_age_s": None if age is None else round(age), "page_coupons": store.get("page_coupons") or []}
     in_page = store.get("coupon_in_page", False)
     if item.coupon and not in_page:  # vitrine já com o badge "com Cupom": cupom aplicado, só compara o preço lido
         try:
