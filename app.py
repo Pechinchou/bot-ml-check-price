@@ -680,6 +680,24 @@ def _amount(value) -> float | None:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
 
 
+RATING_RE = re.compile(r"Classifica\S+\s+(\d(?:[.,]\d+)?)\s+de\s+5", re.I)
+SOLD_RE = re.compile(r"(\d[\d.,]*)\s*(milh\w+|mil|mi|m)?\s+(?:produtos?\s+)?vendidos?", re.I)
+
+
+def card_demand(review: dict) -> tuple[float | None, int | None]:
+    """Nota e vendidos do card: "Classificação 4.8 de 5 estrelas. Mais de 50mil produtos vendidos." -> (4.8, 50000)."""
+    text = review.get("alt_text") or ""
+    rating, sold = RATING_RE.search(text), SOLD_RE.search(text)
+    units = None
+    if sold:
+        number, unit = sold.group(1), (sold.group(2) or "").lower()
+        if unit:
+            units = round(float(number.replace(",", ".")) * (1_000 if unit == "mil" else 1_000_000))
+        else:
+            units = int(re.sub(r"\D", "", number))
+    return (float(rating.group(1).replace(",", ".")) if rating else None), units
+
+
 def deal_from_card(card: dict) -> dict | None:
     """Um card (polycard) da lista -> oferta. Sem id, título ou preço: fora (anúncio quebrado, banner)."""
     meta = card.get("metadata") or {}
@@ -700,6 +718,7 @@ def deal_from_card(card: dict) -> dict | None:
     picture = pictures[0].get("id") if pictures and isinstance(pictures[0], dict) else None
     note = ((price_box.get("discount_complement") or {}).get("values") or [{}])[0].get("label", {}).get("text")
     promotions = [p.get("text") for p in ((parts.get("promotions") or {}).get("promotions") or []) if p.get("text")]
+    rating, sold = card_demand((parts.get("review_compacted") or {}).get("review_compacted") or {})
     return {
         "id": item_id,
         "product_id": meta.get("product_id"),
@@ -711,6 +730,8 @@ def deal_from_card(card: dict) -> dict | None:
         "image_url": DEALS_PICTURE_URL.format(picture) if picture else None,
         "price_note": note,  # "no Pix", "com Cupom", "no Pix com 2 Cupons": o preço já vem com isso aplicado
         "promotions": promotions,
+        "rating": rating,
+        "sold": sold,  # arredondado para baixo pelo ML ("+5mil vendidos"); None = o card não mostra
     }
 
 

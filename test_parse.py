@@ -224,8 +224,17 @@ D = deal_from_card(CARD)
 assert D == {"id": "MLB7699928336", "product_id": "MLB63335606", "url": "https://www.mercadolivre.com.br/celular/p/MLB63335606",
              "title": "Celular Samsung", "price": 1011.12, "old_price": 1855.71, "discount_pct": 45,
              "image_url": "https://http2.mlstatic.com/D_NQ_NP_2X_864503-MLA118251143201_092026-F.webp",
-             "price_note": "no Pix com Cupom", "promotions": ["20% OFF com Cupom"]}  # centavos do tracks, não o 1011 arredondado
+             "price_note": "no Pix com Cupom", "promotions": ["20% OFF com Cupom"],
+             "rating": None, "sold": None}  # centavos do tracks, não o 1011 arredondado
 assert deal_from_card({**CARD, "metadata": {"id": "x"}}) is None  # sem MLB: banner/anúncio quebrado
+def _demand(alt):
+    deal = deal_from_card({**CARD, "components": CARD["components"] + [
+        {"type": "review_compacted", "review_compacted": {"alt_text": alt}}]})
+    return deal["rating"], deal["sold"]
+assert _demand("Classificação 4.8 de 5 estrelas. Mais de 50mil produtos vendidos.") == (4.8, 50_000)
+assert _demand("Classificação 4.9 de 5 estrelas. Mais de 1000 produtos vendidos.") == (4.9, 1000)
+assert _demand("Classificação 4.9 de 5 estrelas. Mais de 1M produtos vendidos.") == (4.9, 1_000_000)
+assert _demand("Mais de 5 produtos vendidos.") == (None, 5) and _demand("") == (None, None)
 OFFERS = parse_deals_page(_page({"data": {"items": [{"card": CARD}], "paging": {"limit": 48, "offset": 0, "total": 374},
                                           "selectors": [{"filter": {"promotion_type": "lightning", "container_id": "MLB1599405-1"},
                                                          "name": "Ofertas relâmpago"}],
