@@ -12,7 +12,7 @@ from importlib.metadata import version as pkg_version
 
 from camoufox.async_api import AsyncCamoufox
 from camoufox.fingerprints import generate_fingerprint
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, WebSocket
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, WebSocket
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, field_validator
 from pathlib import Path
@@ -22,10 +22,25 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 SEL_SOCIAL_PRODUCT = "a.poly-component__link--action-link"  # "Ir para produto" na vitrine do afiliado (/social/...)
 SEL_LOGGED_IN = "a.nav-header-user-myml, .nav-header-user-myml, [data-js='user-menu']"
 COUPONS_URL = "https://www.mercadolivre.com.br/cupons/active"
+WALLET_LIST_KEYS = ("activeCouponsData", "filteredCouponsData")  # "Meus cupons" primeiro: /cupons/filter traz as duas listas
 COUPONS_TTL_S = 300
-MISSING_COUPON_TTL_S = 600  # não digita de novo um código que o ML já recusou/não listou
-COUPONS_MAX_PAGES = 10
+WALLET_MAX_PAGES = 30  # 30 cupons por página: até 900; a conta passou de 300 (336) em 18/12
+WALLET_PAGE_GAP_MS = 1500  # entre páginas da carteira: ritmo de quem rola a lista
+WALLET_READ_BUDGET_S = 120  # páginas extras da carteira param aqui (get_coupon roda dentro do REQUEST_TIMEOUT_S)
+# Cada código é digitado na conta UMA vez (por qualquer captura): repetir o input-code rendeu 403 na conta inteira.
+LEDGER_FILE = Path(os.getenv("COUPON_LEDGER_FILE", "profile/coupon-ledger.json"))
+LEDGER_ANSWERED_TTL_S = 24 * 3600
+LEDGER_UNREACHED_TTL_S = 3600  # tentativa sem resposta (timeout, 403): conta como tentativa por 1 h
+# 3 cupons chegando juntos eram 3 códigos digitados em segundos: entre dois, a pausa de quem digita à mão.
+# Cabe dentro do REQUEST_TIMEOUT_S (a espera + digitar + reler a carteira).
+INSERT_MIN_GAP_S = float(os.getenv("INSERT_MIN_GAP_S", "45"))
+INSERT_PAUSE_STEPS_S = (1800, 3600, 7200, 21600)  # 403 seguidos alongam a pausa: insistir no bloqueio o aprofunda
 STORE_TTL_S = 600  # cache da leitura da loja por URL
+# Listas de ofertas (/ofertas e lista.mercadolivre.com.br) para a automação do promo-feed: uma página por vez, com
+# folga mínima entre duas, seja quem for que chame. O cache cobre "abas" + "testar filtros" logo em seguida na tela.
+DEALS_MIN_GAP_S = float(os.getenv("DEALS_MIN_GAP_S", "40"))
+DEALS_TTL_S = 300
+DEALS_PICTURE_URL = "https://http2.mlstatic.com/D_NQ_NP_2X_{}-F.webp"
 _h = os.getenv("HEADLESS", "0").lower()
 HEADLESS = "virtual" if _h == "virtual" else _h in ("1", "true", "yes")  # virtual = Xvfb (só Linux/Docker); headless: não dá p/ resolver captcha
 # display = navegador visível numa tela virtual fixa (DISPLAY, ex. :99) espelhada por VNC: captcha resolvido remotamente (/captcha/*)
@@ -110,12 +125,14 @@ stats: Counter = Counter()  # contadores p/ /metrics
 captcha_free = asyncio.Event()
 captcha_free.set()
 coupons_cache = (0.0, {})  # (timestamp, {code: cupom})
-missing_coupons: dict[str, tuple[float, str]] = {}  # código -> (ts, msg do ML): já digitado e não apareceu na carteira
 session_cache = (0.0, None)  # (timestamp, logged_in)
 session_lock = asyncio.Lock()  # uma checagem por vez: chamadas simultâneas esperam e reaproveitam o resultado
 captcha_state = {"needed": False, "reason": None, "blocked_url": None, "since": None, "session": None}  # reason: "captcha"|"login"; 1 sessão por vez
 store_cache: dict[str, tuple[float, dict]] = {}  # varrido por sweep_caches() a cada ciclo do watchdog
 store_locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)  # 1 consulta por URL, mesmo em lote
+deals_cache: dict[str, tuple[float, dict]] = {}  # url -> (ts, página de ofertas lida)
+deals_pages = asyncio.Semaphore(1)  # listas de ofertas fora dos SLOTS: nunca tomam a vez da conferência de preço
+last_deals_start = 0.0
 
 
 def parse_price(text: str) -> float:
@@ -243,7 +260,8 @@ def norm_url(url: str) -> str:
 
 def sweep_caches(now: float):
     """Remove entradas vencidas e locks ociosos (sem isso as URLs distintas se acumulam para sempre)."""
-    for cache, ttl in ((store_cache, STORE_TTL_S), (eligible_cache, ELIGIBLE_TTL_S), (ineligible_cache, INELIGIBLE_TTL_S)):
+    for cache, ttl in ((store_cache, STORE_TTL_S), (eligible_cache, ELIGIBLE_TTL_S), (ineligible_cache, INELIGIBLE_TTL_S),
+                       (deals_cache, DEALS_TTL_S)):
         for k in [k for k, v in cache.items() if not fresh(v[0] if isinstance(v, tuple) else v, now, ttl)]:
             cache.pop(k, None)
     for k in [k for k, lock in store_locks.items() if not lock.locked()]:
@@ -307,6 +325,34 @@ def coupon_in_page(area_text: str, price: float, shown: float | None) -> bool:
     return "com cupom" in area_text.lower() or (shown is not None and price < shown - 0.5)
 
 
+BENEFITS_KEY = '"benefits":{"original_price"'
+
+
+def page_coupons(html: str) -> list[dict]:
+    """Cupons que a página do produto já aplicou no preço (benefits.coupons, status "applied"): o "com Cupom" da
+    vitrine. Cupom da loja não tem código; o ML aplica sozinho."""
+    start = html.find(BENEFITS_KEY)
+    if start == -1:
+        return []
+    try:
+        benefits, _ = json.JSONDecoder().raw_decode(html, start + len('"benefits":'))
+    except ValueError:
+        return []
+    found = []
+    for c in benefits.get("coupons") or []:
+        if not isinstance(c, dict) or c.get("status") != "applied":
+            continue
+        before = _amount((c.get("base_price") or {}).get("value"))
+        after = _amount((c.get("partial_price") or {}).get("value"))
+        amount = _amount(((c.get("discount") or {}).get("applied_amount") or {}).get("value"))
+        if before is None or after is None:
+            continue
+        found.append({"campaign_id": c.get("id"), "label": c.get("label") or "Cupom", "source": c.get("source"),
+                      "price_before": before, "price_after": after,
+                      "amount": amount if amount is not None else round(before - after, 2)})
+    return found
+
+
 def final_verdict(price: float, informed: float, coupon_final: float | None, in_page: bool = False) -> tuple[float, bool]:
     """Vitrine vence o cupom: se o informado já bate com a vitrine (ou a página já mostra o cupom), o ML já exibe
     o preço com cupom (aplicar de novo daria desconto em dobro). Retorna (preço final, bateu_com_a_vitrine)."""
@@ -343,6 +389,9 @@ class Item(BaseModel):
     url: str
     price: float
     coupon: str | None = None
+    # Conferência do código (o promo-feed, /cupons): o selo "com Cupom" da vitrine é de OUTRO cupom qualquer e não
+    # prova este código; aqui o código sempre passa pela carteira (e é digitado se faltar).
+    coupon_verify: bool = False
 
     @field_validator("url")
     @classmethod
@@ -523,12 +572,26 @@ def parse_coupons(html: str) -> dict:
     return found
 
 
-async def load_coupons(force: bool = False) -> dict:
-    """Cupons ativos da conta logada; os dados vêm como JSON embutido na página."""
+def wallet_total_pages(html: str) -> int:
+    """Páginas da carteira (/cupons/active?page=N). Sem o JSON de `_n.ctx.r`, cai no `"pagination"` solto no HTML;
+    sem nenhum dos dois, 1 (com aviso: só a 1ª página faria os cupons das outras serem digitados de novo)."""
+    try:
+        return parse_wallet_page(html)["total_pages"]
+    except Exception as e:
+        m = re.search(r'"pagination":\{"page":\d+,"total":(\d+)', html)
+        logging.getLogger("uvicorn.error").warning("paginação da carteira fora do _n.ctx.r (%s); regex: %s",
+                                                   str(e)[:160], m.group(1) if m else "sem paginação")
+        return int(m.group(1)) if m else 1
+
+
+async def load_coupons(force: bool = False, ttl: float = COUPONS_TTL_S) -> tuple[dict, bool]:
+    """Cupons ativos da conta logada, TODAS as páginas (27/11: 79 cupons em 3; só a 1ª deixava os outros
+    como "fora da conta" e o código era digitado de novo). Os dados vêm como JSON embutido na página.
+    -> (cupons, completa): completa=False quando alguma página faltou; aí um código ausente NÃO está fora da conta."""
     global coupons_cache
     ts, cache = coupons_cache
-    if not force and time.time() - ts < COUPONS_TTL_S:
-        return cache
+    if not force and time.time() - ts < ttl:
+        return cache, True  # só leitura completa entra no cache
     async with coupon_pages:
         page = await light_page()
         try:
@@ -536,50 +599,433 @@ async def load_coupons(force: bool = False) -> dict:
             await page.wait_for_selector("text=Meus cupons", timeout=15000)
             html = await page.content()
             found = parse_coupons(html)
-            m = re.search(r'"pagination":\{"page":\d+,"total":(\d+)', html)  # a carteira tem 30 cupons por página
-            for n in range(2, min(int(m.group(1)) if m else 1, COUPONS_MAX_PAGES) + 1):
-                await page.goto(f"{COUPONS_URL}?page={n}", wait_until="domcontentloaded")
-                found |= parse_coupons(await page.content())
+            attach_list_urls(found, html)
+            complete, deadline = True, time.time() + WALLET_READ_BUDGET_S
+            total_pages = wallet_total_pages(html)
+            if total_pages > WALLET_MAX_PAGES:  # o teto corta a carteira: sem isso o corte passava por leitura completa
+                logging.getLogger("uvicorn.error").warning("carteira: %d páginas, lendo só %d", total_pages, WALLET_MAX_PAGES)
+                complete = False
+            for n in range(2, min(total_pages, WALLET_MAX_PAGES) + 1):
+                if time.time() > deadline:  # dentro do REQUEST_TIMEOUT_S de quem chamou: devolve o que já leu
+                    logging.getLogger("uvicorn.error").warning("carteira: prazo esgotado antes da página %d", n)
+                    complete = False
+                    break
+                try:
+                    await page.wait_for_timeout(WALLET_PAGE_GAP_MS)
+                    await page.goto(f"{COUPONS_URL}?page={n}", wait_until="domcontentloaded")
+                    await page.wait_for_selector("text=Meus cupons", timeout=15000)
+                    page_html = await page.content()
+                    page_found = parse_coupons(page_html)
+                    attach_list_urls(page_found, page_html)
+                    for key, c in page_found.items():
+                        found.setdefault(key, c)
+                except Exception as e:  # uma página lenta não joga fora as outras
+                    logging.getLogger("uvicorn.error").warning("carteira: página %d falhou: %s", n, str(e)[:160])
+                    complete = False
         finally:
             await page.close()
-    coupons_cache = (time.time(), found)
-    return found
+    # leitura parcial não vai para o cache: a próxima consulta tenta a carteira inteira de novo
+    coupons_cache = (time.time() if complete else 0.0, found)
+    return found, complete
 
 
-async def add_coupon(code: str) -> str:
-    """Insere o código na conta (modal 'Inserir código' em /cupons); devolve o texto do modal."""
+async def add_coupon(code: str) -> tuple[str, int | None]:
+    """Insere o código na conta (modal 'Inserir código' em /cupons) -> (texto do modal, status HTTP do input-code)."""
     async with coupon_pages:
         page = await browser_ctx.new_page()
         try:
             await page.goto(ADD_COUPON_URL, wait_until="domcontentloaded")
             await page.click(SEL_ADD_COUPON_LINK)
             await page.fill(SEL_ADD_COUPON_INPUT, code)
-            await page.get_by_role("button", name="Inserir", exact=True).click()
+            status = None
+            try:
+                async with page.expect_response(lambda r: "/cupons/api/input-code" in r.url, timeout=15000) as answer:
+                    await page.get_by_role("button", name="Inserir", exact=True).click()
+                status = (await answer.value).status
+            except Exception:  # sem resposta da rota: o texto do modal ainda diz o que houve
+                pass
             await page.wait_for_timeout(2500)
             # sobe do input até o menor ancestral com texto curto: o corpo do modal com a mensagem do site
             return await page.eval_on_selector(SEL_ADD_COUPON_INPUT, """el => {
                 while (el.parentElement && el.innerText.length < 40) el = el.parentElement;
                 return el.innerText.replace(/\\s+/g, ' ').trim();
-            }""")
+            }"""), status
         finally:
             await page.close()
+
+
+
+def wallet_key(coupon: dict) -> str:
+    """Chave do cupom na carteira: o código; sem código ("Eu quero"), `#campaign_id`, que nenhum código digitado tem."""
+    code = str(coupon.get("code") or "").strip().upper()
+    return code or f"#{coupon.get('campaign_id') or ''}"
+
+
+def wallet_coupon(raw: dict) -> dict | None:
+    """Cupom da carteira, em snake_case (rawCoupons) ou camelCase (coupons). Sem código ("Eu quero") entra pela
+    campanha: tem lista de produtos, só não passa pela conferência (não há o que digitar)."""
+    code = str(raw.get("code") or "").strip()
+    campaign = str(raw.get("campaign_id") or raw.get("campaignId") or "")
+    if not code and not campaign:
+        return None
+    future = raw.get("future_coupon_info") or raw.get("futureCouponInfo") or {}
+    status, title = raw.get("status"), raw.get("title")
+    # no ML o expiration_date de cima é o selo de exibição ({"text": "Vence 10 de janeiro"}); a data ISO fica em future_coupon_info
+    expiration = next((v for v in (raw.get("expiration_date"), raw.get("expirationDate"), future.get("expiration_date"),
+                                   future.get("expirationDate")) if isinstance(v, str) and v), None)
+    return {
+        "code": code,
+        "campaign_id": campaign,
+        "status": status.get("id") if isinstance(status, dict) else status,
+        "expiration_date": expiration,
+        "activation_type": raw.get("activation_type") or raw.get("activationType"),
+        "title": title.get("text") if isinstance(title, dict) else title,
+        "list_url": coupon_list_url(raw.get("action")),
+    }
+
+
+def coupon_validity(c: dict, now: float) -> str | None:
+    """Motivo de o cupom da carteira não valer mais (None = vale): status fora de ACTIVE ou vencido."""
+    status = c.get("status_id") or c.get("status")
+    if status and str(status).upper() != "ACTIVE":
+        return "inactive"
+    exp = c.get("expiration_date")
+    if isinstance(exp, str) and exp:
+        try:
+            if datetime.fromisoformat(exp.replace("Z", "+00:00")).timestamp() <= now:
+                return "expired"
+        except ValueError:
+            pass
+    return None
+
+
+def coupon_list_url(action) -> str | None:
+    """Link "Conferir" do cupom: a lista de produtos que ele cobre, já com ?coupon_campaign_id. "Aplicar" (button)
+    não tem lista; só vale o que a /deals/page lê (lista.mercadolivre.com.br ou /ofertas)."""
+    if not isinstance(action, dict) or action.get("type") != "link":
+        return None
+    url = str(action.get("value") or "").split("#")[0]
+    return url if url and deals_url_allowed(url) and coupon_campaign_id(url) else None
+
+
+def attach_list_urls(found: dict, html: str) -> None:
+    """Põe o link da lista em cada cupom e junta os sem código: esses só vêm da lista de "Meus cupons" (o JSON
+    solto da página também traz os de "Todos", que a conta não ativou). Página ilegível: os cupons seguem sem lista."""
+    try:
+        coupons = parse_wallet_page(html)["coupons"]
+    except Exception as e:
+        logging.getLogger("uvicorn.error").warning("carteira: links das listas ilegíveis: %s", str(e)[:160])
+        return
+    for c in coupons:
+        key = wallet_key(c)
+        if c["code"]:
+            if key in found and c["list_url"]:
+                found[key]["list_url"] = c["list_url"]
+        else:
+            found.setdefault(key, c)
+
+
+def parse_wallet_page(html: str) -> dict:
+    """Uma página de /cupons/active -> {page, total_pages, total_coupons, coupons}. Os dados vêm no JSON de
+    `_n.ctx.r=` (pageProps). Sem a lista lá, ValueError: página que não dá para ler nunca vira "carteira vazia"."""
+    start = html.find("_n.ctx.r=")
+    if start == -1:
+        raise ValueError("página sem _n.ctx.r")
+    try:
+        ctx, _ = json.JSONDecoder().raw_decode(html, start + len("_n.ctx.r="))
+    except ValueError as e:
+        raise ValueError(f"_n.ctx.r ilegível: {e}") from e
+    props = (ctx.get("appProps") or {}).get("pageProps") or {}
+    data = next((props[k] for k in WALLET_LIST_KEYS if isinstance(props.get(k), dict)), None)
+    if data is None:
+        raise ValueError(f"pageProps sem lista de cupons (chaves: {sorted(props)[:12]})")
+    pagination = data.get("pagination")
+    if not isinstance(pagination, dict) or not pagination.get("page"):
+        raise ValueError(f"lista sem pagination: {pagination!r}"[:200])
+    raws = next((data[k] for k in ("rawCoupons", "coupons") if isinstance(data.get(k), list)), None)
+    if raws is None:  # lista sem o array de cupons: ilegível, não carteira vazia
+        raise ValueError(f"lista sem rawCoupons/coupons (chaves: {sorted(data)[:12]})")
+    coupons = [c for c in (wallet_coupon(r) for r in raws if isinstance(r, dict)) if c]
+    page = int(pagination["page"])
+    return {
+        "page": page,
+        "total_pages": max(int(pagination.get("total") or page), page),
+        "total_coupons": total.get("number") if isinstance(total := data.get("totalCouponsQuantity"), dict) else total,
+        "coupons": coupons,
+    }
+
+def deals_url_allowed(url: str) -> bool:
+    """Só as listas que a automação lê: /ofertas (abas e filtros na query) e lista.mercadolivre.com.br (cupom, loja)."""
+    u = urlparse(url.strip())
+    if u.scheme != "https":
+        return False
+    if u.hostname == "lista.mercadolivre.com.br":
+        return True
+    return u.hostname == "www.mercadolivre.com.br" and u.path.rstrip("/") == "/ofertas"
+
+
+def coupon_campaign_id(url: str) -> str | None:
+    return dict(parse_qsl(urlparse(url).query)).get("coupon_campaign_id") or None
+
+
+def _amount(value) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) and value > 0 else None
+
+
+PRODUCT_HOSTS = {"www.mercadolivre.com.br", "produto.mercadolivre.com.br"}
+
+
+def deal_url(raw: str, item_id: str) -> str:
+    """Link do card; card patrocinado traz o rastreador click1.mercadolivre.com.br/mclics/..., sem o produto:
+    aí vai o link do próprio anúncio, montado pelo id."""
+    path = raw.split("#")[0]
+    url = path if path.startswith("http") else f"https://{path}" if path else ""
+    if urlparse(url).hostname in PRODUCT_HOSTS:
+        return url
+    return f"https://produto.mercadolivre.com.br/MLB-{item_id.removeprefix('MLB')}"
+
+
+RATING_RE = re.compile(r"Classifica\S+\s+(\d(?:[.,]\d+)?)\s+de\s+5", re.I)
+SOLD_RE = re.compile(r"(\d[\d.,]*)\s*(milh\w+|mil|mi|m)?\s+(?:produtos?\s+)?vendidos?", re.I)
+
+
+def card_demand(review: dict) -> tuple[float | None, int | None]:
+    """Nota e vendidos do card: "Classificação 4.8 de 5 estrelas. Mais de 50mil produtos vendidos." -> (4.8, 50000)."""
+    text = review.get("alt_text") or ""
+    rating, sold = RATING_RE.search(text), SOLD_RE.search(text)
+    units = None
+    if sold:
+        number, unit = sold.group(1), (sold.group(2) or "").lower()
+        if unit:
+            units = round(float(number.replace(",", ".")) * (1_000 if unit == "mil" else 1_000_000))
+        else:
+            units = int(re.sub(r"\D", "", number))
+    return (float(rating.group(1).replace(",", ".")) if rating else None), units
+
+
+def promotion_text(promotion: dict) -> str:
+    """"{1} com Cupom" com os valores no lugar: "R$ 49,19 com Cupom"."""
+    text = str(promotion.get("text") or "")
+    for v in promotion.get("values") or []:
+        amount = _amount((v.get("price") or {}).get("value")) if isinstance(v, dict) else None
+        if amount is not None:
+            brl = f"R$ {amount:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+            text = text.replace("{" + str(v.get("key")) + "}", brl)
+    return text
+
+
+COUPON_CHIP_RE = re.compile(r"com\s+cupom", re.I)
+
+
+def _coupon_chips(node):
+    """Todo {text: "... com Cupom", values: [...]} dentro de um componente (promotions, poly_label ou o que vier)."""
+    if isinstance(node, dict):
+        if isinstance(node.get("text"), str) and COUPON_CHIP_RE.search(node["text"]):
+            yield node
+        for v in node.values():
+            yield from _coupon_chips(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _coupon_chips(v)
+
+
+def card_coupon_price(components: list[dict], price: float) -> float | None:
+    """Selo "R$ X com Cupom" do card, só quando fica abaixo do preço. O componente price fica de fora: lá
+    "com Cupom" (unit_description) diz que o preço já vem com ele."""
+    for chip in _coupon_chips([c for c in components if c.get("type") != "price"]):
+        amounts = [_amount((v.get("price") or {}).get("value")) for v in chip.get("values") or [] if isinstance(v, dict)]
+        if not any(amounts):
+            m = re.search(r"R\$\s*([\d.]+(?:,\d{1,2})?)", chip["text"])
+            amounts = [float(m.group(1).replace(".", "").replace(",", "."))] if m else []
+        for amount in amounts:
+            if amount is not None and 0 < amount < price:
+                return amount
+    return None
+
+
+def deal_from_card(card: dict) -> dict | None:
+    """Um card (polycard) da lista -> oferta. Sem id, título ou preço: fora (anúncio quebrado, banner)."""
+    meta = card.get("metadata") or {}
+    parts = {c.get("type"): c for c in card.get("components") or [] if isinstance(c, dict)}
+    title = (((parts.get("title") or {}).get("title") or {}).get("text") or "").strip()
+    price_box = (parts.get("price") or {}).get("price") or {}
+    # tracks.price.price tem os centavos que o card arredonda (R$ 1.011,12 vira 1011 no current_price)
+    price = _amount(((meta.get("tracks") or {}).get("price") or {}).get("price")) or \
+        _amount((price_box.get("current_price") or {}).get("value"))
+    item_id = meta.get("id")
+    if not (isinstance(item_id, str) and item_id.startswith("MLB") and title and price):
+        return None
+    old_price = next((_amount((v.get("price") or {}).get("value")) for label in price_box.get("price_labels") or []
+                      for v in label.get("values") or [] if v.get("key") == "previous_price"), None)
+    url = deal_url(str(meta.get("url") or ""), item_id)
+    pictures = (card.get("pictures") or {}).get("pictures") or []
+    picture = pictures[0].get("id") if pictures and isinstance(pictures[0], dict) else None
+    note = ((price_box.get("discount_complement") or {}).get("values") or [{}])[0].get("label", {}).get("text")
+    raw_promotions = [p for p in ((parts.get("promotions") or {}).get("promotions") or []) if isinstance(p, dict)]
+    promotions = [promotion_text(p) for p in raw_promotions if p.get("text")]
+    coupon_price = card_coupon_price([c for c in card.get("components") or [] if isinstance(c, dict)], price)
+    rating, sold = card_demand((parts.get("review_compacted") or {}).get("review_compacted") or {})
+    return {
+        "id": item_id,
+        "product_id": meta.get("product_id"),
+        "url": url,
+        "title": title,
+        "price": price,
+        "old_price": old_price if old_price and old_price > price else None,
+        "discount_pct": price_box.get("discount_pct"),
+        "image_url": DEALS_PICTURE_URL.format(picture) if picture else None,
+        "price_note": note,  # "no Pix", "com Cupom", "no Pix com 2 Cupons": o preço já vem com isso aplicado
+        "promotions": promotions,
+        # selo "R$ X com Cupom" abaixo do preço: cupom de aplicar na página (sem código), fora do price
+        "coupon_price": coupon_price,
+        "rating": rating,
+        "sold": sold,  # arredondado para baixo pelo ML ("+5mil vendidos"); None = o card não mostra
+    }
+
+
+def parse_deals_page(html: str) -> dict:
+    """/ofertas (pageProps.data) ou lista (pageProps.initialState) -> {kind, items, tabs, filter_groups, total, has_next}.
+    Página sem a lista: ValueError (nunca "lista vazia", que faria a automação achar que acabou)."""
+    start = html.find("_n.ctx.r=")
+    if start == -1:
+        raise ValueError("página sem _n.ctx.r")
+    try:
+        ctx, _ = json.JSONDecoder().raw_decode(html, start + len("_n.ctx.r="))
+    except ValueError as e:
+        raise ValueError(f"_n.ctx.r ilegível: {e}") from e
+    props = (ctx.get("appProps") or {}).get("pageProps") or {}
+    data, state = props.get("data"), props.get("initialState")
+    if isinstance(data, dict) and isinstance(data.get("items"), list):
+        cards = [i.get("card") for i in data["items"] if isinstance(i, dict)]
+        paging = data.get("paging") or {}
+        limit, offset, total = paging.get("limit") or 48, paging.get("offset") or 0, paging.get("total")
+        tabs = [{"id": urlencode(sorted((k, str(v)) for k, v in (sel.get("filter") or {}).items())), "label": sel.get("name")}
+                for sel in data.get("selectors") or [] if sel.get("filter") and sel.get("name")]
+        groups = [{"id": f.get("id"), "label": f.get("name"),
+                   "values": [{"id": v.get("id"), "label": v.get("name")} for v in f.get("values") or [] if v.get("id")]}
+                  for f in data.get("availableFilters") or [] if f.get("id") and f.get("id") != "price"]
+        kind, has_next = "offers", bool(cards) and isinstance(total, int) and offset + limit < total
+    elif isinstance(state, dict) and isinstance(state.get("results"), list):
+        cards = [r.get("polycard") for r in state["results"] if isinstance(r, dict)]
+        pagination = state.get("pagination") or {}
+        kind, tabs, groups, total = "list", [], [], None
+        has_next = bool(cards) and bool((pagination.get("next_page") or {}).get("url"))
+    else:
+        raise ValueError(f"pageProps sem lista de ofertas (chaves: {sorted(props)[:12]})")
+    items = [d for d in (deal_from_card(c) for c in cards if isinstance(c, dict)) if d]
+    return {"kind": kind, "items": items, "tabs": tabs, "filter_groups": groups, "total": total, "has_next": has_next}
+
+
+async def deals_pace():
+    """DEALS_MIN_GAP_S entre o início de duas leituras de lista (chamado dentro de deals_pages: uma por vez)."""
+    global last_deals_start
+    await asyncio.sleep(max(0.0, last_deals_start + DEALS_MIN_GAP_S - time.time()))
+    last_deals_start = time.time()
 
 
 coupon_lock = asyncio.Lock()  # evita inserir o mesmo código várias vezes em lote
 
 
+def ledger_fresh(entry: dict, now: float) -> bool:
+    ttl = LEDGER_ANSWERED_TTL_S if entry.get("outcome") == "answered" else LEDGER_UNREACHED_TTL_S
+    return fresh(entry.get("at", 0), now, ttl)
+
+
+def load_ledger(path: Path, now: float) -> dict:
+    """{"account", "paused_until", "strikes", "codes": {CÓDIGO: {at, outcome, msg}}}; arquivo ausente/ilegível = vazio.
+    account = `orguserid` da conta dona do registro (None até a primeira inserção)."""
+    try:
+        data = json.loads(path.read_text())
+        codes = {k: v for k, v in data.get("codes", {}).items() if ledger_fresh(v, now)}
+        return {"account": data.get("account") or None, "paused_until": float(data.get("paused_until", 0)),
+                "strikes": int(data.get("strikes", 0)), "codes": codes}
+    except Exception:
+        return {"account": None, "paused_until": 0.0, "strikes": 0, "codes": {}}
+
+
+def account_id(cookies: list[dict]) -> str | None:
+    """Id da conta logada: o cookie `orguserid` só existe logado (ver has_login_cookies)."""
+    return next((c["value"] for c in cookies if c.get("name") == "orguserid" and c.get("value")), None)
+
+
+def bind_ledger_account(data: dict, account: str | None) -> bool:
+    """Liga o registro à conta logada. Outra conta (login pela API, login.py ou profile/ copiado): os códigos e o
+    bloqueio eram da anterior e são zerados. Relogar na MESMA conta não mexe em nada. -> True se mudou."""
+    if not account or data.get("account") == account:
+        return False
+    if data.get("account"):
+        logging.getLogger("uvicorn.error").info("registro de cupons: conta trocou, registro da anterior descartado")
+        data["codes"], data["paused_until"], data["strikes"] = {}, 0.0, 0
+    data["account"] = account  # registro antigo sem conta: adota (manter os códigos é o lado seguro)
+    return True
+
+
+def save_ledger(path: Path, data: dict):
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data))
+        tmp.replace(path)
+    except Exception as e:
+        logging.getLogger("uvicorn.error").warning("registro de cupons não salvo: %s", e)
+
+
+def insert_outcome(status: int | None, msg: str) -> str:
+    """blocked = 403/429 na borda (o código nem chegou na conta); answered = o ML respondeu sobre o cupom.
+    Sem status o input-code não voltou: o texto do modal ("Inserir código ...") não é resposta do ML."""
+    if status in (403, 429):
+        return "blocked"
+    return "answered" if status is not None and msg else "interrupted"
+
+
+def insert_wait(data: dict, now: float) -> float:
+    """Segundos até poder digitar outro código: INSERT_MIN_GAP_S depois do último digitado (o ledger guarda todos)."""
+    last = max((e.get("at") or 0 for e in data["codes"].values()), default=0)
+    return max(0.0, last + INSERT_MIN_GAP_S - now)
+
+
+def pause_after_block(data: dict, now: float) -> float:
+    step = INSERT_PAUSE_STEPS_S[min(data["strikes"], len(INSERT_PAUSE_STEPS_S) - 1)]
+    data["paused_until"], data["strikes"] = now + step, data["strikes"] + 1
+    return step
+
+
+ledger = load_ledger(LEDGER_FILE, time.time())
+
+
 async def get_coupon(code: str) -> tuple[dict | None, str]:
     code = code.strip().upper()
     async with coupon_lock:
-        if c := (await load_coupons()).get(code):
+        wallet, complete = await load_coupons()
+        if c := wallet.get(code):
             return c, ""
-        if (miss := missing_coupons.get(code)) and fresh(miss[0], time.time(), MISSING_COUPON_TTL_S):
-            return None, miss[1]
-        msg = await add_coupon(code)
-        c = (await load_coupons(force=True)).get(code)
-        if c is None:
-            missing_coupons[code] = (time.time(), msg)
-        return c, msg
+        if bind_ledger_account(ledger, account_id(await browser_ctx.cookies())):
+            save_ledger(LEDGER_FILE, ledger)
+        now = time.time()
+        if (entry := ledger["codes"].get(code)) and ledger_fresh(entry, now):  # já digitado: a carteira é a resposta
+            return None, entry.get("msg") or "cupom já inserido nesta conta"
+        if now < ledger["paused_until"]:
+            return None, "inserção de cupom pausada: o Mercado Livre bloqueou a conta"
+        if not complete:  # o código pode estar numa página que não veio: digitar de novo é o que rende 403
+            return None, "carteira lida pela metade: cupom não conferido (tente de novo)"
+        if wait := insert_wait(ledger, now):  # dentro do coupon_lock: os outros códigos esperam atrás
+            await asyncio.sleep(wait)
+            now = time.time()
+        # gravado ANTES de digitar: timeout/queda no meio também conta como tentativa
+        ledger["codes"][code] = {"at": now, "outcome": "interrupted", "msg": ""}
+        save_ledger(LEDGER_FILE, ledger)
+        msg, status = await add_coupon(code)
+        outcome = insert_outcome(status, msg)
+        ledger["codes"][code] = {"at": time.time(), "outcome": outcome, "msg": msg}
+        if outcome == "blocked":
+            step = pause_after_block(ledger, time.time())
+            logging.getLogger("uvicorn.error").warning("input-code %s: ML bloqueou (%s); pausando %ds", code, status, step)
+        elif outcome == "answered":
+            ledger["strikes"] = 0
+        save_ledger(LEDGER_FILE, ledger)
+        if outcome == "blocked":
+            return None, "inserção de cupom pausada: o Mercado Livre bloqueou a conta"
+        return (await load_coupons(force=True))[0].get(code), msg
 
 
 async def coupon_eligible(item_id: str | None, price: float, loyalty: str, code: str) -> bool | None:
@@ -676,13 +1122,15 @@ async def read_store(url: str, started: asyncio.Event) -> dict:
         if price is None:
             return {"status": "not_found"}
         in_page = coupon_in_page(area_text, price, shown)
+        coupons = page_coupons(await page.content()) if in_page else []
         logging.getLogger("uvicorn.error").info("preço: meta/lido=%s visível=%s cupom_na_página=%s texto=%r",
                                                 price, shown, in_page, area_text[:200])  # diagnóstico do "com Cupom"
         # leitura normal: o bloqueio passou. Captcha de OUTRA url não se apaga (o alerta sumia com o item ainda bloqueado)
         if captcha_state["reason"] != "captcha" or captcha_state["blocked_url"] == url \
                 or time.time() - (captcha_state["since"] or 0) > 600:
             clear_blocked()
-        return {"status": "ok", "price": price, "item_id": item_id, "loyalty": loyalty, "coupon_in_page": in_page}
+        return {"status": "ok", "price": price, "item_id": item_id, "loyalty": loyalty, "coupon_in_page": in_page,
+                "page_coupons": coupons}
     except Exception as e:  # um item com erro não derruba o batch
         return {"status": "error", "detail": str(e)}
     finally:
@@ -709,9 +1157,10 @@ async def check(item: Item) -> dict:
     price, with_coupon = store["price"], None
     out = {"status": "ok", "store_price": price, "price_matches": int(price) == int(item.price),
            "coupon_applied": False, "price_with_coupon": None, "cached": age is not None,
-           "cache_age_s": None if age is None else round(age)}
+           "cache_age_s": None if age is None else round(age), "page_coupons": store.get("page_coupons") or []}
     in_page = store.get("coupon_in_page", False)
-    if item.coupon and not in_page:  # vitrine já com o badge "com Cupom": cupom aplicado, só compara o preço lido
+    # vitrine já com o badge "com Cupom": cupom aplicado, só compara o preço lido (menos na conferência do código)
+    if item.coupon and (not in_page or item.coupon_verify):
         try:
             c, msg = await bounded(get_coupon(item.coupon), REQUEST_TIMEOUT_S)
         except Exception as e:  # lista de cupons não carregou: inconclusivo, não "inválido"
@@ -847,6 +1296,166 @@ async def session(refresh: bool = False):
     return {"logged_in": logged, "cached": False}
 
 
+
+@api.get("/coupons/active")
+async def wallet_page(page: int = Query(1, ge=1, le=500)):
+    """Uma página da carteira ("Meus cupons"). Quem chama dá o ritmo entre as páginas; com a conta bloqueada nem abre."""
+    async with coupon_pages:
+        # Checked after the semaphore: a request queued behind one that just hit the captcha must not open a tab.
+        if captcha_state["needed"]:
+            reason = "login_required" if captcha_state["reason"] == "login" else "captcha"
+            return {"status": reason, "detail": "conta bloqueada: veja /captcha/status"}
+        tab = None
+        try:
+            # bounded não espera o cancelamento: com o Firefox travado o semáforo volta e o resto não fica na fila
+            tab = await bounded(light_page(), 30)
+            result = await bounded(read_wallet_tab(tab, page), REQUEST_TIMEOUT_S)
+        except Exception as e:  # inclui ValueError do parse e TimeoutError: erro, nunca carteira vazia
+            return {"status": "error", "detail": f"{type(e).__name__}: {e}"[:300]}
+        finally:
+            if tab is not None:
+                try:
+                    await bounded(tab.close(), 10)
+                except Exception:
+                    pass
+    if result["status"] == "ok":
+        stats["wallet_pages"] += 1
+    return result
+
+
+async def read_wallet_tab(tab, page: int) -> dict:
+    await tab.goto(f"{COUPONS_URL}?page={page}", wait_until="domcontentloaded")
+    if is_login_url(tab.url):
+        flag_blocked("login", HOME_URL)
+        return {"status": "login_required", "detail": f"url: {tab.url}"}
+    if reason := await has_captcha(tab):
+        flag_blocked("captcha", tab.url)
+        return {"status": "captcha", "detail": reason}
+    await tab.wait_for_selector("text=Meus cupons", timeout=15000)
+    parsed = parse_wallet_page(await tab.content())
+    if parsed["page"] != page:  # ML ignorou/limitou ?page=: repetir outra página faria cupons "sumirem"
+        raise ValueError(f"pedida a página {page}, veio a {parsed['page']} de {parsed['total_pages']}")
+    return {"status": "ok", **parsed}
+
+
+@api.get("/coupons/wallet")
+async def coupon_wallet(force: bool = Query(False)):
+    """A carteira inteira, com o link da lista de cada cupom. force=true relê o ML (todas as páginas, com pausa entre
+    elas); sem force, o cache de 5 min. Quem chama limita o force: é a leitura mais cara daqui."""
+    if captcha_state["needed"]:
+        reason = "login_required" if captcha_state["reason"] == "login" else "captcha"
+        return {"status": reason, "detail": "conta bloqueada: veja /captcha/status"}
+    try:
+        wallet, complete = await bounded(load_coupons(force=force), REQUEST_TIMEOUT_S)
+        now = time.time()
+    except Exception as e:
+        return {"status": "error", "detail": f"{type(e).__name__}: {e}"[:300]}
+    return {"status": "ok", "complete": complete, "coupons": wallet_payload(wallet, now)}
+
+
+def wallet_payload(wallet: dict, now: float) -> list[dict]:
+    return [{"code": c.get("code") or None, "campaign_id": str(c.get("campaign_id") or ""), "title": c.get("title"),
+             "list_url": c.get("list_url"), "invalid_reason": coupon_validity(c, now),
+             "expiration_date": c.get("expiration_date")} for c in wallet.values()]
+
+
+@api.get("/coupons/list")
+async def coupon_list(code: str | None = Query(None, min_length=1, max_length=60),
+                      campaign_id: str | None = Query(None, min_length=1, max_length=40),
+                      max_age: int = Query(COUPONS_TTL_S, ge=30, le=COUPONS_TTL_S)):
+    """Lista de produtos de um cupom JÁ na carteira (a conferência o digitou, ou é um "Eu quero" sem código, achado
+    por campaign_id), e se ele ainda vale. Só lê a carteira, nunca digita o código: fora dela responde not_in_wallet.
+    max_age: idade máxima da carteira em cache."""
+    if not code and not campaign_id:
+        raise HTTPException(422, "code ou campaign_id")
+    if captcha_state["needed"]:
+        reason = "login_required" if captcha_state["reason"] == "login" else "captcha"
+        return {"status": reason, "detail": "conta bloqueada: veja /captcha/status"}
+    try:
+        wallet, complete = await bounded(load_coupons(ttl=max_age), REQUEST_TIMEOUT_S)
+    except Exception as e:
+        return {"status": "error", "detail": f"{type(e).__name__}: {e}"[:300]}
+    coupon = (wallet.get(code.strip().upper()) if code else
+              next((c for c in wallet.values() if str(c.get("campaign_id") or "") == campaign_id), None))
+    if not coupon:
+        return {"status": "not_in_wallet" if complete else "error",
+                "detail": None if complete else "carteira lida pela metade"}
+    return {"status": "ok", "code": coupon.get("code") or None, "campaign_id": str(coupon.get("campaign_id") or ""),
+            "title": coupon.get("title"), "list_url": coupon.get("list_url"),
+            "invalid_reason": coupon_validity(coupon, time.time()), "expiration_date": coupon.get("expiration_date")}
+
+
+class CouponReq(BaseModel):
+    code: str
+
+    @field_validator("code")
+    @classmethod
+    def code_shape(cls, v):
+        v = v.strip().upper()
+        if not re.fullmatch(r"[A-Z0-9_-]{3,40}", v):
+            raise ValueError("código de cupom inválido")
+        return v
+
+
+@api.post("/coupons/add")
+async def coupon_add(req: CouponReq):
+    """Digita o código na conta, pelo mesmo caminho da conferência (get_coupon): uma por vez, 45 s entre códigos,
+    código já digitado não vai de novo, 403 pausa. ok = o cupom está em "Meus cupons"; devolve a carteira junto."""
+    if captcha_state["needed"]:
+        reason = "login_required" if captcha_state["reason"] == "login" else "captcha"
+        return {"status": reason, "detail": "conta bloqueada: veja /captcha/status"}
+    try:
+        coupon, msg = await bounded(get_coupon(req.code), REQUEST_TIMEOUT_S)
+    except Exception as e:
+        return {"status": "error", "detail": f"{type(e).__name__}: {e}"[:300]}
+    if not coupon:
+        return {"status": "refused", "detail": msg or "o Mercado Livre não aceitou o código"}
+    # get_coupon acabou de reler a carteira (ou o cupom já estava no cache): ela vai junto, sem nova leitura no ML
+    wallet, complete = coupons_cache[1], coupons_cache[0] > 0
+    return {"status": "ok", "code": coupon.get("code") or req.code, "complete": complete,
+            "coupons": wallet_payload(wallet, time.time())}
+
+
+@api.get("/deals/page")
+async def deals_page(url: str = Query(..., max_length=2000)):
+    """Uma página de lista de ofertas, já lida. Quem chama dá o ritmo e monta a URL (aba, filtros, página); aqui só
+    se garante a folga mínima e que a conta bloqueada não abre aba."""
+    if not deals_url_allowed(url):
+        raise HTTPException(400, "só /ofertas e lista.mercadolivre.com.br")
+    hit = deals_cache.get(url)
+    if hit and fresh(hit[0], time.time(), DEALS_TTL_S):
+        return {**hit[1], "cached": True}
+    async with deals_pages:
+        if captcha_state["needed"]:
+            reason = "login_required" if captcha_state["reason"] == "login" else "captcha"
+            return {"status": reason, "detail": "conta bloqueada: veja /captcha/status"}
+        await deals_pace()
+        tab = await light_page()
+        try:
+            await tab.goto(url, wait_until="domcontentloaded")
+            if is_login_url(tab.url):
+                flag_blocked("login", HOME_URL)
+                return {"status": "login_required", "detail": f"url: {tab.url}"}
+            if reason := await has_captcha(tab):
+                flag_blocked("captcha", tab.url)
+                return {"status": "captcha", "detail": reason}
+            parsed = parse_deals_page(await tab.content())
+        except Exception as e:
+            return {"status": "error", "detail": f"{type(e).__name__}: {e}"[:300]}
+        finally:
+            await tab.close()
+    coupon = None
+    if campaign := coupon_campaign_id(url):
+        try:  # carteira em cache (5 min): o código do cupom não vem na lista, só o "com Cupom" no preço
+            coupon = next((c for c in (await load_coupons())[0].values() if str(c.get("campaign_id")) == campaign), None)
+        except Exception as e:
+            logging.getLogger("uvicorn.error").warning("cupom %s fora da carteira: %s", campaign, e)
+    stats["deals_pages"] += 1
+    result = {"status": "ok", **parsed, "coupon": coupon, "cached": False}
+    deals_cache[url] = (time.time(), result)
+    return result
+
+
 @api.post("/check")
 async def check_one(item: Item):
     with admit(1):
@@ -906,6 +1515,8 @@ def clear_account_caches():
     store_cache.clear()
     eligible_cache.clear()
     ineligible_cache.clear()
+    # o registro de cupons NÃO é zerado aqui: relogar na mesma conta mantém códigos e pausa; troca de conta é
+    # detectada pelo orguserid em get_coupon (bind_ledger_account), venha o login de onde vier
 
 
 async def watch_session(s: dict):

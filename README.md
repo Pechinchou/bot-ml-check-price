@@ -39,8 +39,25 @@ seu sistema/dashboard ──HTTP + token──▶ API (FastAPI, porta 8000)
 - **Uma conta, um navegador, um perfil.** A sessão do Mercado Livre fica em `profile/`.
 - **Ritmo controlado:** 1 aba por vez e intervalo mínimo entre leituras (`MIN_GAP_S`), para reduzir captcha.
 - **Cache de 10 min por URL:** repetir o mesmo produto não reabre a loja.
-- **Cupons** vêm da conta logada (`/cupons/active`); se o código não estiver lá, a API o insere na conta.
+- **Cupons** vêm da conta logada (`/cupons/active`, **todas as páginas** da carteira, até 10); se o código não
+  estiver lá, a API o insere na conta.
+  **Cada código é inserido uma vez só**, por qualquer captura: o registro `profile/coupon-ledger.json`
+  (`COUPON_LEDGER_FILE`) guarda o que já foi digitado por 24 h (1 h se não houve resposta) e sobrevive a restart.
+  Um 403/429 no `input-code` pausa toda inserção por 30 min, e 1 h, 2 h, 6 h nos bloqueios seguidos.
 - Se o navegador do servidor fechar ou morrer, a API **encerra o processo** e o Docker o reinicia sozinho.
+- **Listas de ofertas** (`GET /deals/page?url=…`) para a automação do promo-feed: só `/ofertas` e
+  `lista.mercadolivre.com.br`, uma página por vez, **40 s no mínimo** entre duas (`DEALS_MIN_GAP_S`), cache de 5 min
+  por URL, fora dos `SLOTS` (nunca toma a vez da conferência). Lista de cupom devolve o cupom da carteira pelo
+  `coupon_campaign_id`. Com a conta em captcha/deslogada, responde `captcha`/`login_required` sem abrir aba.
+- **Lista de um cupom** (`GET /coupons/list?code=…`): o link "Conferir" (`list_url`) de um cupom **já na carteira**,
+  para o promo-feed criar a automação do cupom. Só lê a carteira (cache de 5 min), nunca digita o código:
+  fora dela responde `not_in_wallet`. Devolve também `invalid_reason` (`expired`/`inactive`/null) e
+  `expiration_date`; `max_age` (30–300 s) é a idade máxima da carteira em cache.
+- **Carteira inteira** (`GET /coupons/wallet?force=true`): todos os cupons da conta com o `list_url` de cada um.
+  `force` relê todas as páginas no ML (a leitura mais cara daqui); o promo-feed limita a uma a cada 10 min.
+- **Adicionar cupom à conta** (`POST /coupons/add` `{code}`): digita o código em "Meus cupons" pelo mesmo caminho
+  da conferência (uma por vez, `INSERT_MIN_GAP_S` entre códigos, código já digitado não vai de novo, 403 pausa).
+  `ok` traz a carteira (como `/coupons/wallet`, sem ler o ML de novo); `refused` traz a resposta do ML em `detail`.
 
 ---
 
@@ -221,6 +238,7 @@ Todas as rotas abaixo exigem o token (`X-Api-Token` ou `Authorization: Bearer`).
 | `GET` | `/session` | `{"logged_in": true/false, "cached": bool}`: o perfil está logado? A resposta é reaproveitada por `SESSION_CACHE_TTL_S` (30 s); use `?refresh=true` para forçar. Chamadas simultâneas dividem uma só checagem; se passar de `SESSION_TIMEOUT_S` (25 s) devolve o último valor com `stale: true` (ou 504 se nunca checou). Se estiver deslogado, também marca `needed: true` com `reason: "login"` em `/captcha/status`. |
 | `POST` | `/check` | Confere um produto. |
 | `POST` | `/check/batch` | Confere vários (lista de itens). |
+| `GET` | `/coupons/active?page=N` | Uma página da carteira ("Meus cupons"): `{status: "ok", page, total_pages, total_coupons, coupons: [{code, campaign_id, status, expiration_date, activation_type, title}]}`. Só cupons com código. Com a conta bloqueada nem abre a página: `status` `captcha` ou `login_required`; página que não deu para ler é `status: "error"` (nunca carteira vazia). Uma página por chamada: quem chama espaça as páginas (o PromoFeed lê a carteira toda a cada 4 h, 10 s entre páginas). |
 | `GET` | `/captcha/status` | Há bloqueio? `{needed, reason, blocked_url, since, session}`. `reason` é `"captcha"` (verificação) ou `"login"` (conta deslogada). |
 | `POST` | `/captcha/session` | Cria a sessão/link de captcha. Corpo opcional `{"url": "..."}`. |
 | `GET` | `/captcha/session/{id}` | `pending` · `solved` · `expired`. |
