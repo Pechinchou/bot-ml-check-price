@@ -110,7 +110,8 @@ def _page(props: dict) -> str:
     return f'<script id="__NORDIC_RENDERING_CTX__">_n.ctx.r={_json.dumps(ctx)};</script>'
 RAW = [{"campaign_id": "1", "code": "SEMPREOFF", "status": {"id": "ACTIVE"}, "activation_type": "INPUT_CODE",
         "title": {"text": "18% OFF com SEMPREOFF"}, "expiration_date": {"text": "Vence 20 de novembro"},  # selo, não a data
-        "future_coupon_info": {"expiration_date": "2026-11-20T02:59Z"}},
+        "future_coupon_info": {"expiration_date": "2026-11-20T02:59Z"},
+        "action": {"type": "link", "value": "https://lista.mercadolivre.com.br/_Container_1?coupon_campaign_id=1"}},
        {"campaign_id": "2", "code": "", "status": {"id": "ACTIVE"}, "activation_type": "EU_QUERO"}]
 W = parse_wallet_page(_page({"activeCouponsData": {"pagination": {"page": 2, "total": 3}, "rawCoupons": RAW,
                                                    "totalCouponsQuantity": {"number": 85}}}))
@@ -118,11 +119,14 @@ assert W["page"] == 2 and W["total_pages"] == 3 and W["total_coupons"] == 85
 assert parse_wallet_page(_page({"activeCouponsData": {"pagination": {"page": 1, "total": 3}, "rawCoupons": RAW,
                                                       "totalCouponsQuantity": 85}}))["total_coupons"] == 85  # número solto
 assert W["coupons"] == [{"code": "SEMPREOFF", "campaign_id": "1", "status": "ACTIVE", "expiration_date": "2026-11-20T02:59Z",
-                         "activation_type": "INPUT_CODE", "title": "18% OFF com SEMPREOFF"}]  # "Eu quero" sem código fica fora
+                         "activation_type": "INPUT_CODE", "title": "18% OFF com SEMPREOFF",
+                         "list_url": "https://lista.mercadolivre.com.br/_Container_1?coupon_campaign_id=1"},
+                        {"code": "", "campaign_id": "2", "status": "ACTIVE", "expiration_date": None,
+                         "activation_type": "EU_QUERO", "title": None, "list_url": None}]  # "Eu quero" entra pela campanha
 # /cupons/filter traz "Todos" e "Meus cupons": vale a carteira
 both = parse_wallet_page(_page({"filteredCouponsData": {"pagination": {"page": 1, "total": 110}, "rawCoupons": []},
                                 "activeCouponsData": {"pagination": {"page": 1, "total": 3}, "rawCoupons": RAW}}))
-assert both["total_pages"] == 3 and len(both["coupons"]) == 1
+assert both["total_pages"] == 3 and len(both["coupons"]) == 2
 camel = parse_wallet_page(_page({"activeCouponsData": {"pagination": {"page": 1, "total": 1}, "coupons": [
     {"campaignId": "9", "code": "PECHINCHA", "status": {"id": "ACTIVE"}, "expirationDate": {"text": "Vence 1 de janeiro"},
      "futureCouponInfo": {"expiration_date": "2027-01-01T02:59Z"}}]}}))
@@ -224,7 +228,7 @@ D = deal_from_card(CARD)
 assert D == {"id": "MLB7699928336", "product_id": "MLB63335606", "url": "https://www.mercadolivre.com.br/celular/p/MLB63335606",
              "title": "Celular Samsung", "price": 1011.12, "old_price": 1855.71, "discount_pct": 45,
              "image_url": "https://http2.mlstatic.com/D_NQ_NP_2X_864503-MLA118251143201_092026-F.webp",
-             "price_note": "no Pix com Cupom", "promotions": ["20% OFF com Cupom"],
+             "price_note": "no Pix com Cupom", "promotions": ["20% OFF com Cupom"], "coupon_price": None,
              "rating": None, "sold": None}  # centavos do tracks, não o 1011 arredondado
 assert deal_from_card({**CARD, "metadata": {"id": "x"}}) is None  # sem MLB: banner/anúncio quebrado
 def _demand(alt):
@@ -272,3 +276,60 @@ assert page_coupons(BENEFITS) == [{"campaign_id": "15082078", "label": "Cupom da
                                    "price_before": 89.99, "price_after": 87.99, "amount": 2.0}]
 assert page_coupons("sem benefits") == [] and page_coupons('"benefits":{"original_price":{') == []
 print("cupom da página ok")
+
+from app import coupon_list_url
+LIST = "https://lista.mercadolivre.com.br/_Container_14511306-346531003?coupon_campaign_id=14511306"
+assert coupon_list_url({"type": "link", "value": LIST}) == LIST
+assert coupon_list_url({"type": "link", "value": "https://www.mercadolivre.com.br/ofertas?coupon_campaign_id=1&item_ids=MLB1#origin=coupons"}) \
+    == "https://www.mercadolivre.com.br/ofertas?coupon_campaign_id=1&item_ids=MLB1"
+assert coupon_list_url({"type": "button", "value": LIST}) is None
+assert coupon_list_url({"type": "link", "value": "https://lista.mercadolivre.com.br/_Container_1"}) is None  # sem campanha
+assert coupon_list_url({"type": "link", "value": "https://evil.com/?coupon_campaign_id=1"}) is None
+assert coupon_list_url(None) is None
+from app import attach_list_urls
+_found = {"SEMPREOFF": {"code": "SEMPREOFF"}}
+attach_list_urls(_found, _page({"activeCouponsData": {"pagination": {"page": 1, "total": 1}, "rawCoupons": RAW}}))
+assert _found["SEMPREOFF"]["list_url"] == "https://lista.mercadolivre.com.br/_Container_1?coupon_campaign_id=1"
+assert _found["#2"]["code"] == "" and _found["#2"]["campaign_id"] == "2"  # "Eu quero": só pela lista de "Meus cupons"
+_kit = {"campaign_id": "3", "code": "", "status": {"id": "ACTIVE"}, "activation_type": "EU_QUERO",
+        "title": {"text": "15% OFF Kits Presenteáveis"}, "action": {"type": "link", "value": LIST}}
+_found = {}
+attach_list_urls(_found, _page({"filteredCouponsData": {"pagination": {"page": 1, "total": 1}, "rawCoupons": [_kit]},
+                                "activeCouponsData": {"pagination": {"page": 1, "total": 1}, "rawCoupons": []}}))
+assert _found == {}  # "Todos" sem ativar não é da conta
+_found = {}
+attach_list_urls(_found, _page({"activeCouponsData": {"pagination": {"page": 1, "total": 1}, "rawCoupons": [_kit]}}))
+assert _found["#3"]["title"] == "15% OFF Kits Presenteáveis" and _found["#3"]["list_url"] == LIST
+print("lista do cupom ok")
+
+from datetime import datetime, timezone
+from app import coupon_validity
+_now = datetime(2026, 12, 18, 12, tzinfo=timezone.utc).timestamp()
+assert coupon_validity({"status_id": "ACTIVE", "expiration_date": "2026-12-19T02:59:00Z"}, _now) is None
+assert coupon_validity({"status_id": "ACTIVE", "expiration_date": "2026-12-18T02:59:00Z"}, _now) == "expired"
+assert coupon_validity({"status_id": "INACTIVE", "expiration_date": "2026-12-19T02:59:00Z"}, _now) == "inactive"
+assert coupon_validity({"code": "X"}, _now) is None  # sem dado: não barra
+assert coupon_validity({"expiration_date": "lixo"}, _now) is None
+print("validade do cupom ok")
+
+from app import insert_wait, INSERT_MIN_GAP_S
+assert insert_wait({"codes": {}}, 1000) == 0
+assert insert_wait({"codes": {"A": {"at": 1000}}}, 1010) == INSERT_MIN_GAP_S - 10
+assert insert_wait({"codes": {"A": {"at": 1000}, "B": {"at": 900}}}, 1000 + INSERT_MIN_GAP_S + 1) == 0
+print("intervalo entre códigos ok")
+
+from app import card_coupon_price, promotion_text
+_COUPON = {"type": "coupon", "text": "{1} com Cupom", "values": [{"key": "1", "type": "price", "price": {"value": 153.0}}]}
+_PROMOS = {"type": "promotions", "promotions": [_COUPON]}
+assert card_coupon_price([_PROMOS], 164.25) == 153.0
+assert card_coupon_price([_PROMOS], 150.0) is None  # não abaixa: fora
+assert card_coupon_price([{"type": "promotions", "promotions": [{"type": "discount", "text": "x"}]}], 164.25) is None
+_LABEL = {"type": "poly_label", "poly_label": {"text": "{price} com Cupom",
+          "values": [{"key": "price", "type": "price", "price": {"value": 420}}]}}
+assert card_coupon_price([_LABEL], 526.15) == 420
+assert card_coupon_price([{"type": "label", "label": {"text": "R$ 1.420,50 com Cupom"}}], 1526.15) == 1420.5
+# "com Cupom" no próprio preço: o preço já vem com o cupom
+assert card_coupon_price([{"type": "price", "price": {"unit_description": {"text": "com Cupom"},
+                                                       "current_price": {"value": 29.9}}}], 69.0) is None
+assert promotion_text(_COUPON) == "R$ 153,00 com Cupom"
+print("cupom de aplicar no card ok")

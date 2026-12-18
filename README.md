@@ -49,6 +49,12 @@ seu sistema/dashboard ──HTTP + token──▶ API (FastAPI, porta 8000)
   `lista.mercadolivre.com.br`, uma página por vez, **40 s no mínimo** entre duas (`DEALS_MIN_GAP_S`), cache de 5 min
   por URL, fora dos `SLOTS` (nunca toma a vez da conferência). Lista de cupom devolve o cupom da carteira pelo
   `coupon_campaign_id`. Com a conta em captcha/deslogada, responde `captcha`/`login_required` sem abrir aba.
+- **Lista de um cupom** (`GET /coupons/list?code=…`): o link "Conferir" (`list_url`) de um cupom **já na carteira**,
+  para o promo-feed criar a automação do cupom. Só lê a carteira (cache de 5 min), nunca digita o código:
+  fora dela responde `not_in_wallet`. Devolve também `invalid_reason` (`expired`/`inactive`/null) e
+  `expiration_date`; `max_age` (30–300 s) é a idade máxima da carteira em cache.
+- **Carteira inteira** (`GET /coupons/wallet?force=true`): todos os cupons da conta com o `list_url` de cada um.
+  `force` relê todas as páginas no ML (a leitura mais cara daqui); o promo-feed limita a uma a cada 10 min.
 
 ---
 
