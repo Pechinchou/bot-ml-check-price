@@ -1346,10 +1346,13 @@ async def coupon_wallet(force: bool = Query(False)):
         now = time.time()
     except Exception as e:
         return {"status": "error", "detail": f"{type(e).__name__}: {e}"[:300]}
-    coupons = [{"code": c.get("code") or None, "campaign_id": str(c.get("campaign_id") or ""), "title": c.get("title"),
-                "list_url": c.get("list_url"), "invalid_reason": coupon_validity(c, now),
-                "expiration_date": c.get("expiration_date")} for c in wallet.values()]
-    return {"status": "ok", "complete": complete, "coupons": coupons}
+    return {"status": "ok", "complete": complete, "coupons": wallet_payload(wallet, now)}
+
+
+def wallet_payload(wallet: dict, now: float) -> list[dict]:
+    return [{"code": c.get("code") or None, "campaign_id": str(c.get("campaign_id") or ""), "title": c.get("title"),
+             "list_url": c.get("list_url"), "invalid_reason": coupon_validity(c, now),
+             "expiration_date": c.get("expiration_date")} for c in wallet.values()]
 
 
 @api.get("/coupons/list")
@@ -1376,6 +1379,37 @@ async def coupon_list(code: str | None = Query(None, min_length=1, max_length=60
     return {"status": "ok", "code": coupon.get("code") or None, "campaign_id": str(coupon.get("campaign_id") or ""),
             "title": coupon.get("title"), "list_url": coupon.get("list_url"),
             "invalid_reason": coupon_validity(coupon, time.time()), "expiration_date": coupon.get("expiration_date")}
+
+
+class CouponReq(BaseModel):
+    code: str
+
+    @field_validator("code")
+    @classmethod
+    def code_shape(cls, v):
+        v = v.strip().upper()
+        if not re.fullmatch(r"[A-Z0-9_-]{3,40}", v):
+            raise ValueError("código de cupom inválido")
+        return v
+
+
+@api.post("/coupons/add")
+async def coupon_add(req: CouponReq):
+    """Digita o código na conta, pelo mesmo caminho da conferência (get_coupon): uma por vez, 45 s entre códigos,
+    código já digitado não vai de novo, 403 pausa. ok = o cupom está em "Meus cupons"; devolve a carteira junto."""
+    if captcha_state["needed"]:
+        reason = "login_required" if captcha_state["reason"] == "login" else "captcha"
+        return {"status": reason, "detail": "conta bloqueada: veja /captcha/status"}
+    try:
+        coupon, msg = await bounded(get_coupon(req.code), REQUEST_TIMEOUT_S)
+    except Exception as e:
+        return {"status": "error", "detail": f"{type(e).__name__}: {e}"[:300]}
+    if not coupon:
+        return {"status": "refused", "detail": msg or "o Mercado Livre não aceitou o código"}
+    # get_coupon acabou de reler a carteira (ou o cupom já estava no cache): ela vai junto, sem nova leitura no ML
+    wallet, complete = coupons_cache[1], coupons_cache[0] > 0
+    return {"status": "ok", "code": coupon.get("code") or req.code, "complete": complete,
+            "coupons": wallet_payload(wallet, time.time())}
 
 
 @api.get("/deals/page")

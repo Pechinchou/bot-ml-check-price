@@ -55,6 +55,9 @@ seu sistema/dashboard ──HTTP + token──▶ API (FastAPI, porta 8000)
   `expiration_date`; `max_age` (30–300 s) é a idade máxima da carteira em cache.
 - **Carteira inteira** (`GET /coupons/wallet?force=true`): todos os cupons da conta com o `list_url` de cada um.
   `force` relê todas as páginas no ML (a leitura mais cara daqui); o promo-feed limita a uma a cada 10 min.
+- **Adicionar cupom à conta** (`POST /coupons/add` `{code}`): digita o código em "Meus cupons" pelo mesmo caminho
+  da conferência (uma por vez, `INSERT_MIN_GAP_S` entre códigos, código já digitado não vai de novo, 403 pausa).
+  `ok` traz a carteira (como `/coupons/wallet`, sem ler o ML de novo); `refused` traz a resposta do ML em `detail`.
 
 ---
 
