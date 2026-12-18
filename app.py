@@ -24,9 +24,9 @@ SEL_LOGGED_IN = "a.nav-header-user-myml, .nav-header-user-myml, [data-js='user-m
 COUPONS_URL = "https://www.mercadolivre.com.br/cupons/active"
 WALLET_LIST_KEYS = ("activeCouponsData", "filteredCouponsData")  # "Meus cupons" primeiro: /cupons/filter traz as duas listas
 COUPONS_TTL_S = 300
-WALLET_MAX_PAGES = 10
+WALLET_MAX_PAGES = 30  # 30 cupons por página: até 900; a conta passou de 300 (336) em 18/12
 WALLET_PAGE_GAP_MS = 1500  # entre páginas da carteira: ritmo de quem rola a lista
-WALLET_READ_BUDGET_S = 60  # páginas extras da carteira param aqui (get_coupon roda dentro do REQUEST_TIMEOUT_S)
+WALLET_READ_BUDGET_S = 120  # páginas extras da carteira param aqui (get_coupon roda dentro do REQUEST_TIMEOUT_S)
 # Cada código é digitado na conta UMA vez (por qualquer captura): repetir o input-code rendeu 403 na conta inteira.
 LEDGER_FILE = Path(os.getenv("COUPON_LEDGER_FILE", "profile/coupon-ledger.json"))
 LEDGER_ANSWERED_TTL_S = 24 * 3600
@@ -576,12 +576,12 @@ def wallet_total_pages(html: str) -> int:
     """Páginas da carteira (/cupons/active?page=N). Sem o JSON de `_n.ctx.r`, cai no `"pagination"` solto no HTML;
     sem nenhum dos dois, 1 (com aviso: só a 1ª página faria os cupons das outras serem digitados de novo)."""
     try:
-        return min(parse_wallet_page(html)["total_pages"], WALLET_MAX_PAGES)
+        return parse_wallet_page(html)["total_pages"]
     except Exception as e:
         m = re.search(r'"pagination":\{"page":\d+,"total":(\d+)', html)
         logging.getLogger("uvicorn.error").warning("paginação da carteira fora do _n.ctx.r (%s); regex: %s",
                                                    str(e)[:160], m.group(1) if m else "sem paginação")
-        return min(int(m.group(1)), WALLET_MAX_PAGES) if m else 1
+        return int(m.group(1)) if m else 1
 
 
 async def load_coupons(force: bool = False, ttl: float = COUPONS_TTL_S) -> tuple[dict, bool]:
@@ -601,7 +601,11 @@ async def load_coupons(force: bool = False, ttl: float = COUPONS_TTL_S) -> tuple
             found = parse_coupons(html)
             attach_list_urls(found, html)
             complete, deadline = True, time.time() + WALLET_READ_BUDGET_S
-            for n in range(2, wallet_total_pages(html) + 1):
+            total_pages = wallet_total_pages(html)
+            if total_pages > WALLET_MAX_PAGES:  # o teto corta a carteira: sem isso o corte passava por leitura completa
+                logging.getLogger("uvicorn.error").warning("carteira: %d páginas, lendo só %d", total_pages, WALLET_MAX_PAGES)
+                complete = False
+            for n in range(2, min(total_pages, WALLET_MAX_PAGES) + 1):
                 if time.time() > deadline:  # dentro do REQUEST_TIMEOUT_S de quem chamou: devolve o que já leu
                     logging.getLogger("uvicorn.error").warning("carteira: prazo esgotado antes da página %d", n)
                     complete = False

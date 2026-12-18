@@ -205,7 +205,9 @@ assert wallet_total_pages("<html>sem paginação</html>") == 1
 assert wallet_total_pages('<html>{"pagination":{"page":1,"total":3}}</html>') == 3  # sem _n.ctx.r: regex da paginação
 assert wallet_total_pages(_page({"activeCouponsData": {"pagination": {"page": 1, "total": 3}, "rawCoupons": RAW,
                                                        "totalCouponsQuantity": "85"}})) == 3
-assert wallet_total_pages(_page({"activeCouponsData": {"pagination": {"page": 1, "total": 500}, "rawCoupons": RAW}})) == WALLET_MAX_PAGES
+# o total real (12 páginas = 336 cupons, 18/12): o teto corta na leitura e marca a carteira como incompleta
+assert wallet_total_pages(_page({"activeCouponsData": {"pagination": {"page": 1, "total": 12}, "rawCoupons": RAW}})) == 12
+assert WALLET_MAX_PAGES >= 12
 print("carteira paginada ok")
 
 # --- listas de ofertas (/deals/page) ---
